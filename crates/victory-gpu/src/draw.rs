@@ -24,6 +24,13 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+static DYNAMIC_DROPS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn dynamic_drops() -> u64 {
+    DYNAMIC_DROPS.load(Ordering::Relaxed)
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -2993,6 +3000,8 @@ impl State {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
                 }) else {
+                    once!("a root view found no free dynamic descriptor slot: the draw is dropped");
+                    DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -3072,6 +3081,8 @@ impl State {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
                 }) else {
+                    once!("a root view found no free dynamic descriptor slot: the draw is dropped");
+                    DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -5022,6 +5033,8 @@ impl State {
                 continue;
             }
             let Some(host) = heap.host() else {
+                DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
+                made.push((slot, u32::MAX));
                 continue;
             };
             let mut selected: Vec<u32> = group
@@ -5040,14 +5053,18 @@ impl State {
                 .collect();
             selected.sort_unstable();
             selected.dedup();
-            let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
-            let last = table.checked_add(u64::from(n - 1) * 32);
-            if n > crate::descriptor::host::DYNAMIC
-                || last.and_then(|handle| heap.index(handle)).is_none()
-            {
+            let n = (group.max_dword / 8)
+                .max(selected.last().copied().unwrap_or(0))
+                .checked_add(1);
+            let last = n.and_then(|n| table.checked_add(u64::from(n - 1) * 32));
+            let Some(n) = n.filter(|&n| {
+                n <= host.dynamic_count() && last.and_then(|handle| heap.index(handle)).is_some()
+            }) else {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
+                made.push((slot, u32::MAX));
                 continue;
-            }
+            };
             // The table and what its entries hold (record words).
             let key = {
                 let mut h = RecordHash::default();
@@ -5137,6 +5154,7 @@ impl State {
             }) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
+                DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
                 made.push((slot, u32::MAX));
                 continue;
             };
@@ -6650,6 +6668,112 @@ mod tests {
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_a, 0x10);
         assert_eq!(release(heap_a), 0);
         assert_eq!(release(heap_b), 0);
+    }
+
+    #[test]
+    fn oversized_and_fragmented_dynamic_tables_fail_closed() {
+        let Some(host_dev) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let host_list = host_dev.new_list().expect("host list");
+        let heap_ptr = crate::descriptor::test_shader_visible_heap(false, 64);
+        let heap = crate::descriptor::heap(heap_ptr);
+        let mut state = super::State::default();
+        state.set_heaps(&[heap_ptr]);
+        state.set_table(true, 0, heap.start);
+
+        // Oversized table: max_dword = 64 * 8 -> requests n = 65 slots (> 64-slot guest heap).
+        let oversized_plan = super::TablePlan::new(
+            &[victory_shader::UsedResource {
+                kind: victory_shader::ResourceType::Cbv,
+                root: victory_shader::RootType::Table,
+                slot: 0,
+                user_data: 0,
+                table_offset_dwords: 64 * 8,
+                dwords: 4,
+                stride: 0,
+                lower_bound: 0,
+            }],
+            &[],
+        );
+        let drops_before = super::dynamic_drops();
+        let made = state.tables(&host_list, &oversized_plan, true);
+        assert!(
+            made.iter().any(|&(slot, off)| slot == 0 && off == u32::MAX),
+            "oversized descriptor table must fail closed with (slot, u32::MAX), got {:?}",
+            made.to_vec()
+        );
+        assert!(super::dynamic_drops() > drops_before);
+
+        // Dynamic allocation fragmentation & exhaustion:
+        // Occupy all but 4 slots, then alternate 1-slot allocations leaving 2 non-contiguous free slots.
+        let host_heap = heap.host().expect("host view heap");
+        let cap = host_heap.dynamic_count();
+        assert!(cap >= 6, "dynamic pool too small for fragmentation test");
+        assert!(host_heap.dynamic(cap + 1).is_none(), "oversized dynamic(cap + 1) must fail");
+
+        let bulk = host_heap.dynamic(cap - 4).expect("bulk dynamic reservation");
+        let s0 = host_heap.dynamic(1).expect("slot 0");
+        let s1 = host_heap.dynamic(1).expect("slot 1");
+        let s2 = host_heap.dynamic(1).expect("slot 2");
+        let s3 = host_heap.dynamic(1).expect("slot 3");
+        assert_eq!(host_heap.dynamic_free(), 0);
+        assert!(host_heap.dynamic(1).is_none(), "exhausted pool must refuse 1-slot allocation");
+
+        // Free s0 and s2 (leaving s1 and s3 occupied): free == 2, max contiguous run == 1.
+        host_heap.release(s0, 1);
+        host_heap.release(s2, 1);
+        assert_eq!(host_heap.dynamic_free(), 2);
+        assert!(
+            host_heap.dynamic(2).is_none(),
+            "fragmented pool (free=2, max run=1) must refuse 2-slot allocation"
+        );
+
+        let two_slot_cbv = super::TablePlan::new(
+            &[victory_shader::UsedResource {
+                kind: victory_shader::ResourceType::Cbv,
+                root: victory_shader::RootType::Table,
+                slot: 0,
+                user_data: 0,
+                table_offset_dwords: 8, // 2 slots (0 and 1)
+                dwords: 4,
+                stride: 0,
+                lower_bound: 0,
+            }],
+            &[],
+        );
+        let drops_before_frag = super::dynamic_drops();
+        let made_frag = state.tables(&host_list, &two_slot_cbv, true);
+        assert!(
+            made_frag.iter().any(|&(slot, off)| slot == 0 && off == u32::MAX),
+            "fragmented 2-slot CBV table must fail closed with (slot, u32::MAX), got {:?}",
+            made_frag.to_vec()
+        );
+        assert!(super::dynamic_drops() > drops_before_frag);
+
+        // Release s1 to coalesce [s0, s1, s2] into a contiguous 3-slot run:
+        // too_long must reset and 2-slot table allocation must now succeed!
+        host_heap.release(s1, 1);
+        let made_ok = state.tables(&host_list, &two_slot_cbv, true);
+        let &(_, off) = made_ok
+            .iter()
+            .find(|&&(slot, _)| slot == 0)
+            .expect("recovered 2-slot CBV table must return a dynamic offset");
+        assert_ne!(off, u32::MAX, "recovered 2-slot CBV table must succeed");
+        assert!(
+            off / 32 >= host_heap.count(),
+            "dynamic offset must lie in dynamic region >= host.count()"
+        );
+
+        // Clean up all reserved slots.
+        state.tables_done();
+        host_heap.release(s3, 1);
+        host_heap.release(bulk, cap - 4);
+        assert_eq!(host_heap.dynamic_free(), cap);
+
+        let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_ptr, 0x10);
+        assert_eq!(release(heap_ptr), 0);
     }
 }
 

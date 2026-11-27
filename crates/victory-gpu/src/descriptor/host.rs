@@ -1843,6 +1843,17 @@ impl HostHeap {
         self.count
     }
 
+    /// The number of dynamic descriptor slots reserved past [`Self::count`].
+    pub(crate) fn dynamic_count(&self) -> u32 {
+        self.dynamic
+    }
+
+    /// The number of currently free dynamic descriptor slots.
+    #[cfg(test)]
+    pub(crate) fn dynamic_free(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
@@ -2864,7 +2875,7 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
