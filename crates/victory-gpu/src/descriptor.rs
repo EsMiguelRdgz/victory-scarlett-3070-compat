@@ -750,8 +750,32 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
     increment(kind).unwrap_or(0)
 }
 
-/// What our render target views hold: the resource and the view
-/// description, turned into a host view when a command uses them.
+/// Live RTV/DSV resource registry: maps a live guest resource pointer (`usize`)
+/// to a monotonic generation ID so `RtvRecord`s are invalidated when
+/// [`forget`] runs and cannot suffer raw-pointer ABA on address reuse (P3-2).
+static RTV_RESOURCES: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<usize, u64>>> =
+    std::sync::OnceLock::new();
+static NEXT_RTV_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn rtv_resources() -> &'static std::sync::RwLock<std::collections::HashMap<usize, u64>> {
+    RTV_RESOURCES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn rtv_generation_for(resource: This) -> u64 {
+    if resource.is_null() {
+        return 0;
+    }
+    let key = resource as usize;
+    if let Some(&gen_id) = rtv_resources().read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return gen_id;
+    }
+    let mut map = rtv_resources().write().unwrap_or_else(|e| e.into_inner());
+    *map.entry(key)
+        .or_insert_with(|| NEXT_RTV_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What our render target views hold: the resource, its live generation, and
+/// the view description, turned into a host view when a command uses them.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct RtvRecord {
@@ -759,18 +783,19 @@ pub(crate) struct RtvRecord {
     described: u32,
     pub(crate) resource: This,
     desc: [u32; 6],
+    generation: u64,
 }
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
     /// All the view it records is made from: records with equal keys have
-    /// equal views (of the same host texture).
+    /// equal views (of the same host texture and resource generation).
     #[cfg(windows)]
-    pub(crate) fn key(&self) -> (usize, [u32; 7]) {
+    pub(crate) fn key(&self) -> (usize, u64, [u32; 7]) {
         let mut words = [self.described; 7];
         words[1..].copy_from_slice(&self.desc);
-        (self.resource as usize, words)
+        (self.resource as usize, self.generation, words)
     }
 
     /// The view description in the host's type (the same layout).
@@ -828,11 +853,13 @@ pub(crate) extern "system" fn create_rtv(
     }
     // SAFETY: the title passes a description or null.
     let described = unsafe { desc.as_ref() };
+    let generation = rtv_generation_for(resource);
     let record = RtvRecord {
         tag: RTV_TAG,
         described: u32::from(described.is_some()),
         resource,
         desc: described.copied().unwrap_or_default(),
+        generation,
     };
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
@@ -1309,6 +1336,10 @@ pub(crate) fn bump_descriptor_generation() {
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     bump_descriptor_generation();
+    rtv_resources()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&resource);
     #[cfg(windows)]
     WAITING
         .lock()
@@ -1544,7 +1575,18 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
     let record = unsafe { (handle as *const RtvRecord).read_unaligned() };
-    (record.tag == tag).then_some(record)
+    if record.tag != tag {
+        return None;
+    }
+    if record.resource.is_null() {
+        return (record.generation == 0).then_some(record);
+    }
+    let live = rtv_resources()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(record.resource as usize))
+        .copied();
+    (live == Some(record.generation)).then_some(record)
 }
 
 /// Device method.
@@ -2110,5 +2152,72 @@ mod tests {
 
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// P3-2: RTV and DSV records must be invalidated when the referenced guest
+    /// resource is destroyed (`forget`), must not suffer raw-pointer ABA if a
+    /// new resource reuses the same address, and must still accept typed null
+    /// RTV/DSV records.
+    #[test]
+    fn rtv_and_dsv_records_invalidate_on_resource_forget_without_aba() {
+        let null = std::ptr::null();
+        let mut rtv_slot_old = [0u64; 14];
+        let mut dsv_slot_old = [0u64; 14];
+        let mut rtv_slot_new = [0u64; 14];
+        let mut rtv_slot_null = [0u64; 14];
+        let h_rtv_old = rtv_slot_old.as_mut_ptr() as u64;
+        let h_dsv_old = dsv_slot_old.as_mut_ptr() as u64;
+        let h_rtv_new = rtv_slot_new.as_mut_ptr() as u64;
+        let h_rtv_null = rtv_slot_null.as_mut_ptr() as u64;
+
+        let desc = [28u32, 4, 0, 0, 0, 0];
+        let tex = crate::resource::test_uav_texture();
+        let tex_addr = tex as usize;
+        create_rtv(null, tex, &desc, h_rtv_old);
+        create_dsv(null, tex, &desc, h_dsv_old);
+        create_rtv(null, null, &desc, h_rtv_null);
+
+        let rec_rtv = rtv_record(h_rtv_old).expect("live RTV record must resolve");
+        let rec_dsv = dsv_record(h_dsv_old).expect("live DSV record must resolve");
+        assert_eq!(rec_rtv.resource as usize, tex_addr);
+        assert_eq!(rec_dsv.resource as usize, tex_addr);
+        assert!(rtv_record(h_rtv_null).is_some(), "typed null RTV must resolve");
+
+        // Release the guest resource (which invokes `descriptor::forget`).
+        let release = slot::<extern "system" fn(This) -> u32>(tex, 0x10);
+        assert_eq!(release(tex), 0);
+
+        assert!(
+            rtv_record(h_rtv_old).is_none(),
+            "stale RTV record must return None after resource destruction"
+        );
+        assert!(
+            dsv_record(h_dsv_old).is_none(),
+            "stale DSV record must return None after resource destruction"
+        );
+        assert!(
+            rtv_record(h_rtv_null).is_some(),
+            "typed null RTV must remain valid after unrelated resource destruction"
+        );
+
+        // Simulate raw-pointer ABA: a new resource reuses `tex_addr` and gets a
+        // fresh RTV. The old RTV handle must STILL return None, and the new RTV
+        // must have a distinct generation key.
+        create_rtv(null, tex_addr as This, &desc, h_rtv_new);
+        assert!(
+            rtv_record(h_rtv_old).is_none(),
+            "stale RTV record must remain invalid even if a new resource reuses the same address (ABA)"
+        );
+        let rec_new = rtv_record(h_rtv_new).expect("new RTV at reused address must resolve");
+        assert_ne!(
+            rec_new.generation, rec_rtv.generation,
+            "reused address must receive a distinct monotonic RTV generation"
+        );
+        #[cfg(windows)]
+        assert_ne!(rec_new.key(), rec_rtv.key(), "RtvRecord::key must distinguish generations");
+
+        // Clean up the synthetic ABA entry.
+        forget(tex_addr);
+        assert!(rtv_record(h_rtv_new).is_none());
     }
 }

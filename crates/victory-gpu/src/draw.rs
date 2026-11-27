@@ -1556,7 +1556,7 @@ pub(crate) fn dispatched() -> u64 {
 
 /// What a render target or depth view of the host is made from: the host
 /// texture, and [`crate::descriptor::RtvRecord::key`].
-type TargetKey = (usize, (usize, [u32; 7]));
+type TargetKey = (usize, (usize, u64, [u32; 7]));
 
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
