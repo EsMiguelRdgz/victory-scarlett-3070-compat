@@ -13,7 +13,7 @@
 //! constants); nothing is read from a title or its files.
 //!
 //! The interface, for other test suites (M2 coordination):
-//! - [`Warp::new`] → `Option<Warp>` (`None`: no WARP; the test returns).
+//! - [`Warp::new`] → `Option<Warp>` (reports unavailable if WARP cannot create a device).
 //! - [`Warp::texture`] / [`tex_desc`] / [`Warp::buffer`]: resources.
 //! - [`Warp::upload`] / [`Warp::read`]: tight rows in, tight rows out.
 //! - [`Warp::compute`]: HLSL with its own root signature string, SRVs and
@@ -25,12 +25,11 @@
 
 #![allow(dead_code)]
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, PCSTR, s};
 
 /// The software adapter, one command list on it, and its turn.
@@ -160,29 +159,38 @@ impl Warp {
         // SAFETY: plain DXGI queries and D3D12 object creation on the
         // software adapter; a card is never opened.
         unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
-            let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
-                return None;
-            }
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
-            let device = device?;
+            let result = (|| -> windows::core::Result<ID3D12Device> {
+                let adapter = crate::host::warp_adapter()?;
+                let mut device = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                device.ok_or_else(windows::core::Error::empty)
+            })();
+            let device = match result {
+                Ok(device) => device,
+                Err(reason) => {
+                    eprintln!(
+                        "VICTORY_UNAVAILABLE: resource fixture needs D3D12 FL 12.0 WARP: {reason}"
+                    );
+                    return None;
+                }
+            };
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                     ..Default::default()
                 })
-                .ok()?;
+                .expect("initialize WARP resource fixture");
             let allocator: ID3D12CommandAllocator = device
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .ok()?;
+                .expect("initialize WARP resource fixture");
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-                .ok()?;
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-            let event = CreateEventW(None, false, false, None).ok()?;
+                .expect("initialize WARP resource fixture");
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("initialize WARP resource fixture");
+            let event =
+                CreateEventW(None, false, false, None).expect("initialize WARP resource fixture");
             Some(Self {
                 device,
                 queue,
@@ -199,6 +207,23 @@ impl Warp {
 
     /// Whether the adapter takes `format` for all of `support1`.
     pub(crate) fn supports(&self, format: DXGI_FORMAT, support1: D3D12_FORMAT_SUPPORT1) -> bool {
+        self.supports_format(format, support1, D3D12_FORMAT_SUPPORT2_NONE)
+    }
+
+    pub(crate) fn supports_typed_store(&self, format: DXGI_FORMAT) -> bool {
+        self.supports_format(
+            format,
+            D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
+        )
+    }
+
+    fn supports_format(
+        &self,
+        format: DXGI_FORMAT,
+        support1: D3D12_FORMAT_SUPPORT1,
+        support2: D3D12_FORMAT_SUPPORT2,
+    ) -> bool {
         let mut s = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
             Format: format,
             ..Default::default()
@@ -213,7 +238,25 @@ impl Warp {
                 )
                 .is_ok()
         };
-        ok && s.Support1.0 & support1.0 == support1.0
+        ok && s.Support1.0 & support1.0 == support1.0 && s.Support2.0 & support2.0 == support2.0
+    }
+
+    pub(crate) fn require_typed_casting(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: the runtime writes a single Options3 structure.
+        let supported = unsafe {
+            self.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS3,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+                .is_ok()
+        } && options.CastingFullyTypedFormatSupported.as_bool();
+        if !supported {
+            eprintln!("VICTORY_UNAVAILABLE: WARP fully typed format casting");
+        }
+        supported
     }
 
     /// A committed texture in the default heap.
@@ -333,7 +376,13 @@ impl Warp {
             self.fence
                 .SetEventOnCompletion(self.submitted, self.event)
                 .unwrap();
-            WaitForSingleObject(self.event, INFINITE);
+            const FENCE_TIMEOUT_MS: u32 = 30_000;
+            let waited = WaitForSingleObject(self.event, FENCE_TIMEOUT_MS);
+            assert_eq!(
+                waited, WAIT_OBJECT_0,
+                "WARP resource fixture fence {} did not signal within {FENCE_TIMEOUT_MS} ms",
+                self.submitted
+            );
             if let Err(e) = self.device.GetDeviceRemovedReason() {
                 panic!("WARP device removed: {e}");
             }

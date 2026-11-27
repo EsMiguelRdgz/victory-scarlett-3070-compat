@@ -1030,6 +1030,10 @@ pub enum View<'a> {
     Texture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F 3D texture SRV (width, height, depth, texels slice by slice).
+    Texture3D(u32, u32, u32, &'a [[f32; 4]]),
+    /// An RGBA32F 2D texture array SRV (width, height, slices, mips, texels in D3D subresource order).
+    Texture2DArray(u32, u32, u16, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
     /// An RGBA32F texture UAV (width, height), zeroed.
@@ -1209,10 +1213,13 @@ impl Host {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * view_size;
                 match *v {
-                    View::Texture(..) | View::Cube(..) => {
-                        let (w, h, mut texels, faces, mips) = match *v {
-                            View::Texture(w, h, t) => (w, h, t, 1, 1),
-                            View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                    View::Texture(..) | View::Cube(..) | View::Texture2DArray(..) => {
+                        let (w, h, mut texels, faces, mips, is_cube, is_array) = match *v {
+                            View::Texture(w, h, t) => (w, h, t, 1u32, 1u16, false, false),
+                            View::Cube(n, mips, t) => (n, n, t, 6, mips, true, false),
+                            View::Texture2DArray(w, h, slices, mips, t) => {
+                                (w, h, t, u32::from(slices), mips, false, true)
+                            }
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
@@ -1273,12 +1280,101 @@ impl Host {
                                 },
                             },
                         };
-                        dev.CreateShaderResourceView(
-                            &tex,
-                            (faces == 6).then_some(&cube as *const _),
-                            at,
-                        );
+                        let array = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                    MipLevels: u32::from(mips),
+                                    ArraySize: faces,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        let srv = if is_cube {
+                            Some(&cube as *const _)
+                        } else if is_array {
+                            Some(&array as *const _)
+                        } else {
+                            None
+                        };
+                        dev.CreateShaderResourceView(&tex, srv, at);
                         keep.push(tex);
+                    }
+                    View::Texture3D(w, h, depth, texels) => {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                            Width: u64::from(w),
+                            Height: h,
+                            DepthOrArraySize: depth as u16,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            SampleDesc: sample,
+                            ..Default::default()
+                        };
+                        let tex = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let pitch = (w as usize * 16).next_multiple_of(256);
+                        let slice_bytes = pitch * h as usize;
+                        let upload = make(
+                            D3D12_HEAP_TYPE_UPLOAD,
+                            &buffer((slice_bytes * depth as usize) as u64, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                        )?;
+                        let mut p = std::ptr::null_mut();
+                        upload.Map(0, None, Some(&mut p)).map_err(err)?;
+                        for z in 0..depth as usize {
+                            for y in 0..h as usize {
+                                let start = (z * h as usize + y) * w as usize;
+                                let row = &texels[start..start + w as usize];
+                                std::ptr::copy_nonoverlapping(
+                                    row.as_ptr().cast::<u8>(),
+                                    p.cast::<u8>().add(z * slice_bytes + y * pitch),
+                                    row.len() * 16,
+                                );
+                            }
+                        }
+                        upload.Unmap(0, None);
+                        let src = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&upload),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                    Offset: 0,
+                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                        Width: w,
+                                        Height: h,
+                                        Depth: depth,
+                                        RowPitch: pitch as u32,
+                                    },
+                                },
+                            },
+                        };
+                        list.CopyTextureRegion(&subresource(&tex), 0, 0, 0, &src, None);
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture3D: D3D12_TEX3D_SRV {
+                                    MipLevels: 1,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateShaderResourceView(&tex, Some(&srv), at);
+                        keep.push(tex);
+                        keep.push(upload);
                     }
                     View::RawUav(_) | View::HalfUav(_) => {
                         // (dwords, format, elements, flags)

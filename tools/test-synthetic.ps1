@@ -1,5 +1,8 @@
 #requires -Version 7.0
-param([switch]$Diagnostics)
+param(
+    [switch]$Diagnostics,
+    [ValidateNotNullOrEmpty()][string]$TargetDir = 'target/m1b-validation'
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -16,7 +19,7 @@ try {
     $env:VICTORY_D3D12_WARP = '1'
     $features = @()
     if ($Diagnostics) { $features += '--all-features' }
-    cargo +1.98.1 test --workspace --locked --no-fail-fast --lib --bins --tests @features --target-dir target/m1b-validation --color never -- --test-threads=1 --show-output --color never *> $log
+    cargo +1.98.1 test --workspace --locked --no-fail-fast --lib --bins --tests @features --target-dir $TargetDir --color never -- --test-threads=1 --show-output --color never *> $log
     $cargoExit = $LASTEXITCODE
 } finally {
     Remove-Item Env:VICTORY_D3D12_WARP -ErrorAction SilentlyContinue
