@@ -47,6 +47,20 @@ const fn v_mov_b32(vdst: u8, src0: u16) -> u32 {
     0x7E00_0200 | ((vdst as u32) << 17) | (src0 as u32 & 0x1FF)
 }
 
+const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+    [
+        0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+        (src0 as u32 & 0x1FF) | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
+    ]
+}
+
+const fn buffer_store_dword_offen(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+    [
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
 const fn v_mov_b32_lit(vdst: u8, lit: u32) -> [u32; 2] {
     [0x7E00_02FF | ((vdst as u32) << 17), lit]
 }
@@ -474,4 +488,84 @@ fn s_min_max_sets_scc_to_comparison_result() {
             "case {idx} (op={op:#x}, a={a:#x}, b={b:#x}): got ({got_res:#x}, scc={got_scc}), expected ({exp_res:#x}, scc={exp_scc})"
         );
     }
+}
+
+/// F-05: AMD RDNA 2 ISA defines `v_writelane_b32 vdst, src0, src1` as:
+///   - ignoring `EXEC` (writes the target lane even when inactive), and
+///   - masking `src1` to the wave size (`src1[4:0]` in Wave32, `src1[5:0]` in Wave64).
+#[test]
+fn v_writelane_b32_ignores_exec_and_masks_lane_index() {
+    let mut words = Vec::new();
+    words.push(s_mov_b32(1, 0x80)); // s1 = 0
+    words.extend([0xF408_0300, 0xFA00_0000]); // s_load_dwordx4 s[12:15], s[0:1], 0 (RawUav)
+
+    // v0 holds local thread id (0..3). Initialize v1 = 0x1111_1111 in all lanes.
+    words.extend(v_mov_b32_lit(1, 0x1111_1111));
+
+    // Case A: lane index 33 -> 33 & 31 == 1 in Wave32.
+    words.extend(s_mov_b32_lit(4, 0xCAFE_BABE));
+    words.extend(s_mov_b32_lit(5, 33));
+    words.extend(vop3(0x361, 1, 4, 5, 0)); // v_writelane_b32 v1, s4, s5
+
+    // Case B: deactivate lane 2 in EXEC (no branch, guarded block), then write lane 2.
+    // v_cmp_ne_u32 vcc_lo, 2 (0x82), v0
+    words.push(0x7C00_0000 | (0xC5u32 << 17) | (0u32 << 9) | 0x82);
+    // s_and_saveexec_b32 s6, vcc_lo (106)
+    words.push(0xBE80_0000 | (6u32 << 16) | (0x3Cu32 << 8) | 106);
+    words.extend(s_mov_b32_lit(4, 0xDEAD_BEEF));
+    words.extend(s_mov_b32_lit(5, 2));
+    words.extend(vop3(0x361, 1, 4, 5, 0)); // v_writelane_b32 v1, s4, s5 (must write inactive lane 2!)
+    // s_mov_b32 exec_lo (126), s6
+    words.push(s_mov_b32(126, 6));
+
+    // Store v1 per lane at byte offset tid * 4: v_lshlrev_b32 v2, 2 (0x82), v0 (VOP2 op 0x18)
+    words.push((0x18u32 << 25) | (2u32 << 17) | (0u32 << 9) | 0x82);
+    words.extend(buffer_store_dword_offen(1, 2, 12));
+    words.push(S_ENDPGM);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+
+    let (shader, _) = build_compute_shader(&native).expect("lower");
+    let facts = super::bitcode::take_last_ir_facts();
+    validate_dxil(&shader.dxil);
+
+    // Case A: lane index 33 must be masked to 33 & 31 == 1 in Wave32.
+    assert!(
+        facts.cmp_eq_consts.contains(&1) && !facts.cmp_eq_consts.contains(&33),
+        "v_writelane_b32 must mask lane index 33 to 1 in Wave32; cmp_eq_consts={:?}",
+        facts.cmp_eq_consts
+    );
+    // Case B: v_writelane_b32 ignores EXEC, so it must emit zero Tag::Guard selects.
+    assert_eq!(
+        facts.guard_selects, 0,
+        "v_writelane_b32 must ignore EXEC (got {} guard selects)",
+        facts.guard_selects
+    );
 }

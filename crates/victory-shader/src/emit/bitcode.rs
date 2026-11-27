@@ -10,6 +10,62 @@ use std::collections::HashMap;
 pub mod census;
 pub mod opt;
 
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IrFacts {
+    pub guard_selects: u32,
+    pub has_fcmp_uno: bool,
+    pub cmp_eq_consts: Vec<i64>,
+    pub select_count: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_IR_FACTS: std::cell::RefCell<Option<IrFacts>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_ir_facts() -> IrFacts {
+    LAST_IR_FACTS
+        .with(|cell| cell.borrow_mut().take())
+        .expect("no IR facts recorded by Module::write")
+}
+
+#[cfg(test)]
+impl Module {
+    fn record_ir_facts(&self) {
+        let mut facts = IrFacts::default();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let inst = &self.insts[id as usize];
+                if self.tags.get(&id).copied() == Some(Tag::Guard) {
+                    facts.guard_selects += 1;
+                }
+                match &inst.op {
+                    Op::Cmp(p, a, b) => {
+                        if *p == pred::UNO {
+                            facts.has_fcmp_uno = true;
+                        }
+                        if *p == pred::EQ {
+                            if let Some(k) = self.int_value(*a) {
+                                facts.cmp_eq_consts.push(k);
+                            }
+                            if let Some(k) = self.int_value(*b) {
+                                facts.cmp_eq_consts.push(k);
+                            }
+                        }
+                    }
+                    Op::Select(_, _, _) => {
+                        facts.select_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        LAST_IR_FACTS.with(|cell| *cell.borrow_mut() = Some(facts));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
 
@@ -695,6 +751,8 @@ impl Module {
 
         // Phis nothing reads are left out (one register per phi makes many).
         let live = self.live();
+        #[cfg(test)]
+        self.record_ir_facts();
 
         // Blocks are laid out in reverse postorder, so every block follows
         // its forward predecessors (drivers take a branch to an earlier
