@@ -513,14 +513,11 @@ impl Work for Job {
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }
-        let taken = std::mem::replace(self, Job::Wait(crate::fence::FenceRef::null(), 0));
-        let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
-            Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
-            other => {
-                *self = other;
-                return Err(next);
-            }
+        use std::mem::take;
+        let (queue, mut lists, mut order, mut parts, mut signals) = match self {
+            Job::Run(q, lists, order) => (*q, take(lists), take(order), Vec::new(), Vec::new()),
+            Job::Joined(q, lists, order, parts, signals) => (*q, take(lists), take(order), take(parts), take(signals)),
+            _ => return Err(next),
         };
         let run = matches!(next, Job::Run(..));
         match next {
@@ -882,6 +879,30 @@ pub(super) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn fence_jobs_and_readiness_snapshot_outlive_guest_release() {
+        let mut guest = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut guest), crate::object::S_OK);
+        let owner = crate::fence::FenceRef::retain(guest);
+        let wait = Job::Wait(owner.clone(), 2);
+        let ask = wait.ask().unwrap();
+        drop(wait);
+        let signal = Job::Signal(owner.clone(), 1);
+        let joined = Job::Joined(0, Vec::new(), Vec::new(), Vec::new(), vec![(owner, 2)]);
+        let release = crate::object::slot::<extern "system" fn(This) -> u32>(guest, 0x10);
+        assert_eq!(release(guest), 3);
+        signal.go(false);
+        assert!(!Job::met(&ask));
+        QUEUED.fetch_add(1, Relaxed);
+        joined.go(false);
+        assert!(Job::met(&ask));
+        // The readiness snapshot is the last owner. Keep a counted probe to
+        // observe its drop and the final release without reading freed memory.
+        assert_eq!(crate::object::add_ref(guest), 2);
+        drop(ask);
+        assert_eq!(release(guest), 0);
+    }
 
     type Log = Arc<Mutex<Vec<String>>>;
 

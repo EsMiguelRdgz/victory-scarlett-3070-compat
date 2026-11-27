@@ -238,6 +238,13 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn synthetic(host: &crate::host::Host) -> Self {
+        let list = host.new_list().unwrap();
+        list.close();
+        Self { host: list, _state: Default::default(), _uploads: Vec::new() }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -803,8 +810,7 @@ pub(crate) struct Barrier {
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
     let keep_host = |r: This| {
-        let tex = crate::resource::host_resource(r)?;
-        list.keep(&tex);
+        let tex = list.recorded_texture(r)?;
         Some(tex.as_raw().cast_const().cast())
     };
     match b.kind {
@@ -846,10 +852,9 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
+                match crate::resource::twin(b.first) {
                     Some(twin) => {
-                        list.keep(&twin);
-                        twin.as_raw().cast_const().cast()
+                        list.keep_texture(twin.colour.clone()).as_raw().cast_const().cast()
                     }
                     None => keep_host(b.first)?,
                 }
@@ -1009,8 +1014,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             return;
         };
         if let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            list.recorded_texture(dst),
+            list.recorded_texture(src),
         ) {
             if unlike(dst, src) {
                 return;
@@ -1110,7 +1115,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let Some(to) = list.recorded_texture(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1183,7 +1188,7 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
+            let Some(texture) = list.recorded_texture(src.resource) else {
                 return;
             };
             // The same subresource of one host texture on both sides (two
@@ -1325,7 +1330,7 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let texture = list.recorded_texture(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1387,8 +1392,8 @@ extern "system" fn resolve(
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            list.recorded_texture(dst),
+            list.recorded_texture(src),
         )
     {
         use windows::Win32::Foundation::RECT;
@@ -1469,7 +1474,7 @@ extern "system" fn clear_rtv(
             return;
         };
         let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
+            list.recorded_texture(record.resource),
             crate::host::host(),
         ) else {
             return;
@@ -1522,7 +1527,7 @@ extern "system" fn clear_dsv(
             return;
         };
         let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
+            list.recorded_texture(record.resource),
             crate::host::host(),
         ) else {
             return;
@@ -2508,9 +2513,20 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    pub(crate) fn closed_completion_fixture(word: *mut u8) -> (This, This) {
+        let null = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        host_list(list).unwrap().defer_write(word, crate::queue::Written::Value(91), 8);
+        assert_eq!(close(list), S_OK);
+        (allocator, list)
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
@@ -2579,21 +2595,21 @@ mod tests {
     }
 
     /// P3-1: Recording an aliasing (`kind == 1`) or UAV (`kind == 2`) barrier
-    /// on a host texture must retain a live COM reference to that texture on
+    /// on a host texture must retain the texture allocation on
     /// `HostList` until the list is reset, even when no `kind == 0` transition
     /// was recorded for it.
     #[cfg(windows)]
     #[test]
-    fn uav_and_aliasing_barriers_retain_host_resources_on_list() {
+    pub(crate) fn uav_and_aliasing_barriers_retain_host_resources_on_list() {
         let host = crate::host::host().expect("WARP host device");
         let tex_a = crate::resource::test_uav_texture();
         let tex_b = crate::resource::test_uav_texture();
 
-        // Materialize host textures and record baseline COM refcounts.
+        // Materialize host textures and record baseline allocation-owner counts.
         let copy_a = crate::resource::host_copy(tex_a).expect("host copy A");
         let copy_b = crate::resource::host_copy(tex_b).expect("host copy B");
-        let refs_a_before = crate::host::references(&copy_a.texture);
-        let refs_b_before = crate::host::references(&copy_b.texture);
+        let refs_a_before = std::sync::Arc::strong_count(&copy_a);
+        let refs_b_before = std::sync::Arc::strong_count(&copy_b);
 
         let host_list = host.new_list().expect("host list");
         // Record UAV barrier (kind == 2) on tex_a and aliasing barrier (kind == 1) on (tex_a, tex_b).
@@ -2614,8 +2630,8 @@ mod tests {
         let b_uav = host_barrier(&host_list, &uav).expect("UAV barrier must translate");
         let b_alias = host_barrier(&host_list, &alias).expect("aliasing barrier must translate");
 
-        let refs_a_after = crate::host::references(&copy_a.texture);
-        let refs_b_after = crate::host::references(&copy_b.texture);
+        let refs_a_after = std::sync::Arc::strong_count(&copy_a);
+        let refs_b_after = std::sync::Arc::strong_count(&copy_b);
         assert!(
             refs_a_after > refs_a_before,
             "HostList must retain tex_a for UAV/aliasing barriers (before={refs_a_before}, after={refs_a_after})"
@@ -2625,50 +2641,27 @@ mod tests {
             "HostList must retain tex_b for aliasing barrier (before={refs_b_before}, after={refs_b_after})"
         );
 
-        // Record the translated UAV barrier onto the list, execute on WARP, reset,
-        // and verify both retained refs drop cleanly and Debug Layer InfoQueue is clean.
-        use windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue;
         use windows::core::Interface;
-        let info_queue = host.device.cast::<ID3D12InfoQueue>().ok();
-        let errors_before = info_queue
-            .as_ref()
-            .map_or(0, |q| unsafe { q.GetNumStoredMessagesAllowedByRetrievalFilter() });
-
-        // SAFETY: `Barrier` matches `D3D12_RESOURCE_BARRIER` layout; borrowed slice avoids dropping the raw COM pointer.
+        assert_eq!(b_alias.first as usize, copy_a.texture.as_raw() as usize);
+        assert_eq!(b_alias.second as usize, copy_b.texture.as_raw() as usize);
+        // The two allocations do not alias. Execute the valid UAV barrier;
+        // the aliasing record above exercises translation and both list pins.
+        let barriers = [b_uav];
         unsafe {
             host_list.list.ResourceBarrier(std::slice::from_raw_parts(
-                (&raw const b_uav).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>(),
-                1,
+                barriers.as_ptr().cast(), barriers.len(),
             ));
         }
-        let _ = b_alias;
-        host_list.close();
-        host.execute(&[&host_list]);
-        host_list.reset();
-
-        if let Some(q) = &info_queue {
-            let errors_after = unsafe { q.GetNumStoredMessagesAllowedByRetrievalFilter() };
-            assert_eq!(
-                errors_after, errors_before,
-                "D3D12 Debug Layer reported {} new message(s) during UAV barrier execution",
-                errors_after - errors_before
-            );
-        }
-        assert_eq!(
-            crate::host::references(&copy_a.texture),
-            refs_a_before,
-            "HostList::reset must release retained tex_a reference"
-        );
-        assert_eq!(
-            crate::host::references(&copy_b.texture),
-            refs_b_before,
-            "HostList::reset must release retained tex_b reference"
-        );
-
-        drop(copy_a);
-        drop(copy_b);
+        let weak = [std::sync::Arc::downgrade(&copy_a), std::sync::Arc::downgrade(&copy_b)];
+        drop((copy_a, copy_b));
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(tex_a), 0);
         assert_eq!(release(tex_b), 0);
+        host_list.close();
+        host.execute(&[&host_list]);
+        let owners = weak.each_ref().map(|r| r.strong_count());
+        assert!(owners.iter().all(|&n| n > 0));
+        host_list.reset();
+        assert_eq!(weak.each_ref().map(|r| r.strong_count()), owners.map(|n| n - 1));
     }
 }

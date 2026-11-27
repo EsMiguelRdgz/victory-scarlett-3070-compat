@@ -1291,6 +1291,34 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 #[cfg(windows)]
 type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 
+#[cfg(windows)]
+fn take_idle_copy(r: &Resource, idle_ms: u64, frames: u64) -> Option<Made> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames)
+        || !exclusively_owned(made.as_ref()?) {
+        return None;
+    }
+    // Invalidate staging before another recorder can acquire a new generation.
+    crate::texture::unstage(std::ptr::from_ref(r).cast());
+    r.host.wanted.store(u32::MAX, Relaxed);
+    made.take()
+}
+
+/// Called with Hosted::made locked. Acquisition clones Made under the same lock.
+/// A colour/plane view can independently own either an Arc or a COM reference.
+#[cfg(windows)]
+fn exclusively_owned((main, twin): &Made) -> bool {
+    let sole_texture = |t: &std::sync::Arc<HostTexture>| {
+        std::sync::Arc::strong_count(t) == 1 && crate::host::references(&t.texture) == 1
+    };
+    sole_texture(main) && twin.as_ref().is_none_or(|t| {
+        std::sync::Arc::strong_count(t) == 1 && sole_texture(&t.colour)
+            && t.plane.as_ref().is_none_or(sole_texture)
+    })
+}
+
+
 /// A title texture's host side. The host copy is made when something first
 /// uses the texture, not when the title creates it: the title
 /// had created 3,871 textures (9.2 GB on the host) before its world's first
@@ -2394,24 +2422,7 @@ pub(crate) fn let_go_idle() {
     let began = std::time::Instant::now();
     // (coder K2) Lets `at`'s host copy go if it is idle and held by nothing else: its bytes.
     let let_go = |at: usize, r: &Resource, by: GoneBy| -> Option<u64> {
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                made.take()
-            } else {
-                None
-            }
-        };
-        let (host, _) = gone?;
+        let (host, _) = take_idle_copy(r, idle_ms, IDLE_FRAMES)?;
         if let Some(o) = &occupancy
             && o.used_of(windows::core::Interface::as_raw(&host.texture) as usize).is_some_and(|u| u * 2 < 64 << 20)
         {
@@ -2596,10 +2607,9 @@ fn let_go_freed(most: u64) -> u64 {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                 match made.as_ref() {
                     None => None,
-                    Some((host, _))
+                    Some(entry)
                         if r.host.used.load(Relaxed) <= when
-                            && std::sync::Arc::strong_count(host) == 1
-                            && crate::host::references(&host.texture) == 1 =>
+                            && exclusively_owned(entry) =>
                     {
                         crate::texture::unstage(this as This);
                         r.host.wanted.store(u32::MAX, Relaxed);
@@ -2971,9 +2981,7 @@ fn let_go_unmapped() {
             }
             let gone = {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                let free = made.as_ref().is_some_and(|(host, _)| {
-                    std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1
-                });
+                let free = made.as_ref().is_some_and(exclusively_owned);
                 if free {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
@@ -4370,6 +4378,21 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn owned_resource_blocks_concurrent_eviction_until_release() {
+        let guest = test_uav_texture() as usize;
+        let handle = host_resource(guest as This).expect("WARP texture");
+        let try_evict = || std::thread::spawn(move || {
+            take_idle_copy(resource(guest as This), 0, 0).is_some()
+        }).join().unwrap();
+        assert!(!try_evict());
+        drop(handle);
+        assert!(try_evict());
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(guest as This, 0x10)(guest as This), 0);
+    }
+
     use crate::object::slot;
 
     /// (M1) The default stand-in for R9G9B9E5 targets keeps every channel's

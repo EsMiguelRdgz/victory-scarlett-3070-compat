@@ -563,6 +563,18 @@ extern "system" fn release(this: This) -> u32 {
     left
 }
 
+#[cfg(all(windows, test))]
+pub(crate) fn submit_completion_fixture(word: *mut u8) {
+    let (allocator, list) = crate::list::tests::closed_completion_fixture(word);
+    let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+    let mut queue = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut queue), S_OK);
+    execute(queue, 1, &list);
+    for object in [list, allocator, queue] {
+        crate::object::slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
+    }
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -1416,6 +1428,8 @@ mod tests {
             }
         };
 
+        assert_eq!(wait(q, std::ptr::null(), 1), E_INVALIDARG);
+        assert_eq!(signal(q, std::ptr::null(), 1), E_INVALIDARG);
         assert_eq!(refcount(f), 1, "initial fence refcount must be 1");
         assert_eq!(wait(q, f, 1), S_OK);
         assert_eq!(signal(q, f, 2), S_OK);

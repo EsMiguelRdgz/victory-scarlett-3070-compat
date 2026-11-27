@@ -521,6 +521,7 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
+    trim_preludes(&mut PRELUDE_IDLE.lock().unwrap_or_else(|e| e.into_inner()));
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -876,6 +877,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ASSERT_DEBUG_MESSAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INJECT_WAIT_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// Unit tests whose outcome depends on how a hardware driver behaves where
@@ -953,10 +960,14 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer only in builds with diagnostics.
         let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        let mut enabled_debug_layer = false;
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
-                Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
+                Ok(()) => if let Some(layer) = &layer {
+                    layer.EnableDebugLayer();
+                    enabled_debug_layer = true;
+                },
                 Err(e) => tracing::warn!(error = %e, "no D3D12 debug layer"),
             }
             // GPU-based validation (`VICTORY_D3D12_GBV`): out-of-range
@@ -1062,7 +1073,7 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
-        let messages = debug
+        let messages = enabled_debug_layer
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -1320,18 +1331,31 @@ impl PreludeSlot {
     }
 }
 
+// The cache limit applies to idle allocators. Pending allocators are owned
+// by this pool until the singleton direct queue confirms their exact point.
+fn trim_preludes(idle: &mut Vec<(u64, Prelude)>) {
+    let mut excess = idle.len().saturating_sub(max_preludes());
+    if excess == 0 { return; }
+    let completed = HOST.get().and_then(Option::as_ref).map(|h| unsafe { h.fence.GetCompletedValue() });
+    idle.retain(|(point, _)| {
+        let ready = *point == 0 || completed.is_some_and(|v| v != u64::MAX && v >= *point);
+        if excess > 0 && ready {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 impl Drop for PreludeSlot {
     fn drop(&mut self) {
         let old = std::mem::replace(&mut self.inner, OnceLock::new());
         if let Some(prelude) = old.into_inner().flatten() {
             let fence_value = self.last_fence.load(Ordering::Acquire);
             let mut idle = PRELUDE_IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            if idle.len() < max_preludes() {
-                idle.push((fence_value, prelude));
-            } else if fence_value > 0 {
-                drop(idle);
-                retire(prelude);
-            }
+            idle.push((fence_value, prelude));
+            trim_preludes(&mut idle);
         }
     }
 }
@@ -2583,6 +2607,7 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    recorded_textures: std::collections::HashMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3705,11 +3730,7 @@ fn late_helper() {
         // The card first, without the submission lock: the submitting
         // thread prepares and sends meanwhile.
         if !host.wait_fence_on(target, event, "late helper fence wait failed") {
-            // SAFETY: plain device-removal query.
-            if unsafe { host.device.GetDeviceRemovedReason() }.is_ok() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
+            fail(format_args!("late helper could not confirm host fence {target}"));
         }
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -3855,6 +3876,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                if completed == u64::MAX {
+                    drop(line);
+                    fail(format_args!("device removed while landing relay flights"));
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -3885,14 +3910,8 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                if !host.wait_fence_on(target, event, "relay wait failed") {
+                    fail(format_args!("relay could not confirm host fence {target}"));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -4469,10 +4488,18 @@ impl Host {
     /// removed), so callers never advance `FINISHED` or bury retired resources
     /// after a failed synchronization operation.
     fn wait_fence_on(&self, target: u64, event: HANDLE, label: &str) -> bool {
-        // SAFETY: `self.fence` is our live host fence; `event` is a caller-supplied
+        #[cfg(test)]
+        if INJECT_WAIT_FAILURE.with(|fault| fault.get() == Some(label)) {
+            return false;
+        }
+        Self::confirmed_wait(&self.fence, target, event, label)
+    }
+
+    fn confirmed_wait(fence: &ID3D12Fence, target: u64, event: HANDLE, label: &str) -> bool {
+        // SAFETY: `fence` is a live queue fence; `event` is a caller-supplied
         // event handle whose failure is handled via the returned `Result`.
         unsafe {
-            match self.fence.SetEventOnCompletion(target, event) {
+            match fence.SetEventOnCompletion(target, event) {
                 Ok(()) => {
                     let wait = WaitForSingleObject(event, INFINITE);
                     if wait != windows::Win32::Foundation::WAIT_OBJECT_0 {
@@ -4483,7 +4510,7 @@ impl Host {
                     tracing::warn!(error = %e, target, "{label}");
                 }
             }
-            let completed = self.fence.GetCompletedValue();
+            let completed = fence.GetCompletedValue();
             completed != u64::MAX && completed >= target
         }
     }
@@ -5247,10 +5274,11 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    if !Self::confirmed_wait(&fence, sent, event, "relay readback wait failed") {
+                        fail(format_args!("relay readback fence {sent} unconfirmed"));
+                    }
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5262,10 +5290,11 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                if !Self::confirmed_wait(&fence, sent, event, "relay readback wait failed") {
+                    fail(format_args!("relay readback fence {sent} unconfirmed"));
+                }
                 Ok(after)
             })()
         };
@@ -5554,9 +5583,10 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    if !self.wait_fence_on(*submitted, self.event, "readback wait failed") {
+                        fail(format_args!("readback fence {} unconfirmed", *submitted));
+                    }
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -5804,25 +5834,21 @@ impl Host {
         let _settling = crate::timeline::span("settling flights");
         let mut counted = false;
         loop {
-            let items = {
+            let (count, flights) = {
                 let mut line = line();
                 if line.line.is_empty() {
                     line.settling = false;
                     break;
                 }
                 line.settling = true;
-                line.written.clear();
-                line.lists = 0;
-                std::mem::take(&mut line.line)
+                (line.line.len(), line.line.iter().filter(|i| matches!(i, Late::Run(_))).count())
             };
-            let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
             if !counted {
                 counted = true;
                 LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
                 LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
             }
             LATE_STATS[11].fetch_add(flights as u64, Ordering::Relaxed);
-            let mut settled_ok = true;
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
@@ -5846,62 +5872,46 @@ impl Host {
                 crate::copystat::card_waited(gpu.as_micros() as u64, || {
                     format!("{flights} submissions sent ahead, settled together")
                 });
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    let runs: Vec<&HostList> = items
-                        .iter()
-                        .filter_map(|i| match i {
-                            Late::Run(f) => Some(f),
-                            _ => None,
-                        })
-                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
-                        .collect();
-                    fail(format_args!(
-                        "host GPU device removed after {flights} submissions sent ahead (VICTORY_LATE_WAIT=1) of {} lists{}{}",
-                        runs.len(),
-                        self.removal_data(&runs),
-                        last_notes(&runs)
-                    ));
-                }
-                if !waited {
-                    settled_ok = false;
-                } else {
-                    submitting(3, flights);
-                    let copying = std::time::Instant::now();
-                    let mut seen = std::collections::HashSet::new();
-                    let mut back: Vec<Declared> = Vec::new();
-                    for item in &items {
-                        let Late::Run(flight) = item else {
-                            continue;
-                        };
-                        if let Some(card) = &flight.card {
-                            self.card_back(card, submitted, &mut seen);
-                        }
-                        for (shadow, ranges) in &flight.back {
-                            match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                                Some((_, all)) => {
-                                    for range in ranges {
-                                        if !all.contains(range) {
-                                            all.push(*range);
-                                        }
-                                    }
-                                }
-                                None => back.push((shadow.clone(), ranges.clone())),
-                            }
-                        }
-                    }
-                    hand_back(&back);
-                    copy_back(0, copying.elapsed().as_micros() as u64);
+                if !waited || unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    line().settling = false;
+                    fail(format_args!("completion unconfirmed for {flights} flights at host fence {}", *submitted));
                 }
             }
-            if !settled_ok {
+            // Only the submission-lock owner can append flights. Signals and writes
+            // arriving during the wait stay behind this batch.
+            let items: Vec<_> = {
                 let mut line = line();
-                let mut restored = items;
-                restored.append(&mut line.line);
-                line.line = restored;
-                line.lists += flights;
-                line.settling = false;
-                break;
+                line.written.clear();
+                line.lists = 0;
+                line.line.drain(..count).collect()
+            };
+            if flights > 0 {
+                submitting(3, flights);
+                let copying = std::time::Instant::now();
+                let mut seen = std::collections::HashSet::new();
+                let mut back: Vec<Declared> = Vec::new();
+                for item in &items {
+                    let Late::Run(flight) = item else {
+                        continue;
+                    };
+                    if let Some(card) = &flight.card {
+                        self.card_back(card, submitted, &mut seen);
+                    }
+                    for (shadow, ranges) in &flight.back {
+                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                            Some((_, all)) => {
+                                for range in ranges {
+                                    if !all.contains(range) {
+                                        all.push(*range);
+                                    }
+                                }
+                            }
+                            None => back.push((shadow.clone(), ranges.clone())),
+                        }
+                    }
+                }
+                hand_back(&back);
+                copy_back(0, copying.elapsed().as_micros() as u64);
             }
             // In the order given: what tells the title the card is done.
             let mut last = 0;
@@ -6158,12 +6168,15 @@ impl Host {
         if shape::on() {
             shape::measure(runs);
         }
-        let mut preludes_used: Vec<&HostList> = Vec::new();
-        for list in runs {
+        let mut preludes_used: Vec<(usize, Option<PreludeSlot>)> = Vec::new();
+        for (index, &list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
-                preludes_used.push(list);
+            // Repeated occurrences can require different transitions in one batch.
+            let repeated = preludes_used.iter().any(|(i, _)| std::ptr::eq(runs[*i], list));
+            let extra = repeated.then(PreludeSlot::new);
+            if let Some(prelude) = list.prelude(extra.as_ref().unwrap_or(&list.prelude)) {
+                preludes_used.push((index, extra));
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -6246,8 +6259,8 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            for list in &preludes_used {
-                list.prelude.mark_submitted(*submitted);
+            for (index, extra) in &preludes_used {
+                extra.as_ref().unwrap_or(&runs[*index].prelude).mark_submitted(*submitted);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
@@ -6304,11 +6317,12 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
-        let mut all_waited = true;
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
-            for list in &preludes_used {
-                list.prelude.mark_submitted(*submitted);
+            for (index, extra) in &preludes_used {
+                if groups.len() == 1 || *index == i {
+                    extra.as_ref().unwrap_or(&runs[*index].prelude).mark_submitted(*submitted);
+                }
             }
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
@@ -6341,7 +6355,7 @@ impl Host {
                 }
             };
             if !waited {
-                all_waited = false;
+                fail(format_args!("completion unconfirmed for synchronous host submission {}", *submitted));
             }
             // With timing on each group is one of `runs` (and the compare
             // of copies in the card's memory, with the last): every
@@ -6370,10 +6384,6 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
-        if all_waited {
-            FINISHED.store(this_submission, Ordering::Release);
-            bury(this_submission);
-        }
         let gpu = prepared.elapsed();
         submission_us(0, (prepared - started).as_micros() as u64);
         submission_us(1, gpu.as_micros() as u64);
@@ -6442,6 +6452,8 @@ impl Host {
                 what.write(at as *mut u8, bytes);
             }
         }
+        FINISHED.store(this_submission, Ordering::Release);
+        bury(this_submission);
         self.log_messages();
         submitting(0, 0);
         #[cfg(feature = "diagnostics")]
@@ -6635,6 +6647,10 @@ impl Host {
                 }
             }
             queue.ClearStoredMessages();
+        }
+        #[cfg(test)]
+        if ASSERT_DEBUG_MESSAGES.with(|flag| flag.get()) {
+            assert!(first_error.is_none(), "D3D12 debug error: {first_error:?}");
         }
         first_error
     }
@@ -7228,7 +7244,7 @@ impl HostList {
     /// states become those the list ends with. For depth textures with a
     /// colour twin it first copies the side the list uses as it finds it
     /// from the other, if a list submitted earlier left it behind.
-    fn prelude(&self) -> Option<ID3D12CommandList> {
+    fn prelude(&self, slot: &PreludeSlot) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7292,14 +7308,21 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
+        let Some((allocator, list)) = slot
             .get_or_init(|| host().and_then(|h| h.make_prelude()))
         else {
             fail(format_args!("no host list for a state prelude"));
         };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        let point = slot.last_fence.load(Ordering::Acquire);
+        if point != 0 {
+            let host = host().expect("submitted prelude has a host");
+            let completed = unsafe { host.fence.GetCompletedValue() };
+            if completed == u64::MAX || (completed < point &&
+                !host.wait_fence_on(point, host.event, "prelude allocator wait failed")) {
+                fail(format_args!("prelude allocator fence {point} unconfirmed"));
+            }
+        }
+        // SAFETY: the previous submission is complete and the textures are live.
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
@@ -7395,6 +7418,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.recorded_textures.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -7847,6 +7871,17 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    // Retain the exact allocation, including reserved-resource tile ownership.
+    pub(crate) fn keep_texture(&self, texture: std::sync::Arc<crate::resource::HostTexture>) -> ID3D12Resource {
+        let resource = texture.texture.clone();
+        self.deferred().recorded_textures.entry(resource.as_raw() as usize).or_insert(texture);
+        resource
+    }
+
+    pub(crate) fn recorded_texture(&self, guest: crate::object::This) -> Option<ID3D12Resource> {
+        Some(self.keep_texture(crate::resource::host_copy(guest)?))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -12058,12 +12093,6 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
         let host = super::host().expect("WARP host device");
 
-        // Drain any pre-existing idle preludes so we observe our own deterministically.
-        super::PRELUDE_IDLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-
         let slot = super::PreludeSlot::new();
         let prelude = host.make_prelude().expect("first prelude");
         let first_raw = prelude.0.as_raw();
@@ -12129,119 +12158,129 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         unsafe {
             third.0.Reset().expect("reset completed prelude allocator");
         }
-        if let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() {
-            let count = unsafe { queue.GetNumStoredMessages() };
-            let mut errors = Vec::new();
-            for i in 0..count {
-                let mut len = 0usize;
-                unsafe {
-                    let _ = queue.GetMessage(i, None, &mut len);
-                }
-                if len == 0 {
-                    continue;
-                }
-                let mut buf = vec![0u64; len.div_ceil(8)];
-                let msg = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                if unsafe { queue.GetMessage(i, Some(msg), &mut len) }.is_ok() {
-                    let m = unsafe { &*msg };
-                    if m.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION
-                        || m.Severity == D3D12_MESSAGE_SEVERITY_ERROR
-                    {
-                        let bytes = unsafe {
-                            std::slice::from_raw_parts(
-                                m.pDescription,
-                                m.DescriptionByteLength.saturating_sub(1),
-                            )
-                        };
-                        errors.push(String::from_utf8_lossy(bytes).into_owned());
-                    }
-                }
-            }
-            unsafe { queue.ClearStoredMessages() };
-            assert!(errors.is_empty(), "D3D12 Debug Layer errors: {errors:?}");
-        }
         drop(second);
         drop(third);
     }
 
-    /// P5-2: When `SetEventOnCompletion` fails while the GPU has not reached
-    /// `target`, `wait_fence_on` must return `false` so completion counters
-    /// (`FINISHED`) and retirement (`bury`) do not advance prematurely.
     #[test]
-    fn failed_fence_wait_does_not_confirm_completion_or_bury() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Graphics::Direct3D12::*;
-
-        let host = super::host().expect("WARP host device");
-
-        struct GateGuard(ID3D12Fence);
-        impl Drop for GateGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = self.0.Signal(1);
-                }
-            }
-        }
-        struct DropFlag(Arc<AtomicBool>);
-        impl Drop for DropFlag {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-
-        let gate: ID3D12Fence = unsafe {
-            host.device
-                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
-                .expect("gate fence")
+    fn debug_layer_checks_barriers_and_prelude() {
+        let Some(host) = super::host() else { return };
+        let Some(queue) = &host.messages else {
+            eprintln!("VICTORY_UNAVAILABLE: enabled D3D12 Debug Layer and InfoQueue required");
+            return;
         };
-        let _guard = GateGuard(gate.clone());
+        unsafe { queue.ClearStoredMessages() };
+        super::ASSERT_DEBUG_MESSAGES.with(|flag| flag.set(true));
+        prelude_allocator_is_not_reused_while_in_flight();
+        crate::list::tests::uav_and_aliasing_barriers_retain_host_resources_on_list();
+        host.log_messages();
+        super::ASSERT_DEBUG_MESSAGES.with(|flag| flag.set(false));
+    }
 
-        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        *submitted += 1;
-        let target = *submitted;
-        unsafe {
-            host.queue.Wait(&gate, 1).expect("queue wait on gate");
-            host.queue.Signal(&host.fence, target).expect("signal host fence");
+    // Isolate the fatal callback and once-per-process feature gates from libtest.
+    fn failure_child(mode: &str) -> bool {
+        const CHILD: &str = "SCARLETT_M3BR_CHILD";
+        if let Ok(selected) = std::env::var(CHILD) {
+            if selected != mode { return false; }
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                std::process::exit(74);
+            });
+            return true;
         }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([std::thread::current().name().unwrap(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD, mode)
+            .env("VICTORY_D3D12_WARP", "1")
+            .env("VICTORY_LATE_WAIT", if mode == "sync" { "0" } else { "1" })
+            .env("VICTORY_RELAY", "0")
+            .env("VICTORY_SPLIT_WAITS", "0")
+            .env("VICTORY_MAX_PRELUDES", "0")
+            .output().unwrap();
+        assert_eq!(output.status.code(), Some(73), "{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
 
-        let dropped = Arc::new(AtomicBool::new(false));
-        let prev_finished = super::FINISHED.load(Ordering::Acquire);
-        let this_submission = super::STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-        super::retire(DropFlag(dropped.clone()));
+    static COMPLETION_WORD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-        // An invalid non-null event handle makes `SetEventOnCompletion` fail
-        // immediately without blocking or UB.
-        let invalid_event = HANDLE(usize::MAX as *mut std::ffi::c_void);
-        let waited = host.wait_fence_on(target, invalid_event, "test invalid event wait");
-        if waited {
-            super::FINISHED.store(this_submission, Ordering::Release);
-            super::bury(this_submission);
+    #[test]
+    fn synchronous_execute_stops_on_unconfirmed_completion() {
+        if !failure_child("sync") { return; }
+        assert!(super::host().is_some());
+        super::on_failure(|reason| {
+            use std::sync::atomic::Ordering::Acquire;
+            assert!(reason.contains("completion unconfirmed for synchronous host submission"));
+            assert_eq!(super::FINISHED.load(Acquire), 0);
+            assert_eq!(COMPLETION_WORD.load(Acquire), 0);
+            std::process::exit(73)
+        });
+        super::INJECT_WAIT_FAILURE.with(|fault| fault.set(Some("host submission not waited for")));
+        crate::queue::submit_completion_fixture(COMPLETION_WORD.as_ptr().cast());
+        panic!("unconfirmed synchronous queue execute returned");
+    }
+
+    #[test]
+    fn overflowing_prelude_uses_direct_fence_only() {
+        if !failure_child("overflow") { return; }
+        let host = super::host().unwrap();
+        let slot = super::PreludeSlot::new();
+        slot.set(Some(host.make_prelude().unwrap())).unwrap();
+        let target = unsafe { host.fence.GetCompletedValue() } + 1;
+        slot.mark_submitted(target);
+        drop(slot);
+        super::bury(u64::MAX);
+        assert_eq!(super::PRELUDE_IDLE.lock().unwrap().len(), 1);
+        // An isolated fence point with no pending GPU work.
+        unsafe { host.fence.Signal(target).unwrap() };
+        super::bury(0);
+        assert!(super::PRELUDE_IDLE.lock().unwrap().is_empty());
+        std::process::exit(73)
+    }
+
+    #[test]
+    fn unconfirmed_late_wait_preserves_the_flight_and_its_effects() {
+        for mode in ["settle", "helper"] {
+            if !failure_child(mode) { continue; }
+            let host = super::host().unwrap();
+            let mut guest = std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(), 3, 0, &crate::fence::FENCE_IIDS[0], &mut guest), crate::object::S_OK);
+            let fence = crate::fence::FenceRef::retain(guest);
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(guest, 0x10)(guest);
+            let lists = (0..2).map(|_| crate::list::Detached::synthetic(host)).collect();
+            {
+                let mut line = super::line();
+                line.target = 7;
+                line.lists = 2;
+                line.written.push((12, 20));
+                line.line.push(super::Late::Run(super::Flight {
+                    number: 1, fence: 7, lists, order: vec![0, 1], card: None,
+                    back: Vec::new(), own: None, texture_back_ranges: vec![(12, 20)],
+                }));
+                line.line.push(super::Late::Write(COMPLETION_WORD.as_ptr() as usize, crate::queue::Written::Value(91), 8));
+                line.line.push(super::Late::Signal(fence, 9));
+            }
+            super::on_failure(|reason| {
+                assert!(reason.contains("completion unconfirmed") || reason.contains("late helper could not confirm"));
+                let line = super::line();
+                assert_eq!((line.target, line.lists, line.settling), (7, 2, false));
+                assert_eq!(line.written, [(12, 20)]);
+                let [super::Late::Run(f), super::Late::Write(..), super::Late::Signal(fence, 9)] = line.line.as_slice() else {
+                    panic!("flight or completion actions lost or reordered");
+                };
+                assert_eq!((f.lists.len(), f.order.as_slice()), (2, &[0, 1][..]));
+                assert_eq!(fence.completed(), 3);
+                assert!(line.landed.is_empty());
+                assert_eq!(COMPLETION_WORD.load(std::sync::atomic::Ordering::Acquire), 0);
+                std::process::exit(73)
+            });
+            if mode == "helper" {
+                super::INJECT_WAIT_FAILURE.with(|f| f.set(Some("late helper fence wait failed")));
+                super::late_helper();
+            } else {
+                super::INJECT_WAIT_FAILURE.with(|f| f.set(Some("submissions sent ahead not waited for")));
+                host.settle(&mut 7, super::WHY_FENCE);
+            }
+            panic!("unconfirmed late completion returned");
         }
-
-        assert!(!waited, "failed SetEventOnCompletion while GPU is behind target must return false");
-        assert_eq!(
-            super::FINISHED.load(Ordering::Acquire),
-            prev_finished,
-            "FINISHED must not advance after a failed fence wait"
-        );
-        assert!(
-            !dropped.load(Ordering::SeqCst),
-            "retired object must not be buried after a failed fence wait"
-        );
-
-        // Release the gate and wait with the real event: now completion is confirmed.
-        drop(_guard);
-        let waited_ok = host.wait_fence_on(target, host.event, "test valid event wait");
-        drop(submitted);
-        assert!(waited_ok, "valid fence wait after gate release must succeed");
-        super::FINISHED.store(this_submission, Ordering::Release);
-        super::bury(this_submission + super::bury_lag());
-        assert!(
-            dropped.load(Ordering::SeqCst),
-            "retired object should be buried once fence completion is confirmed"
-        );
     }
 }
-
