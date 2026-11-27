@@ -5750,6 +5750,7 @@ impl<'a> Lower<'a> {
             MaskData::None => self.uniform_test(inst),
         };
         let effect = matches!(inst.fields, Fields::Exp { .. })
+            || matches!(inst.fields, Fields::Buffer { lds: true, .. })
             || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
             || name.contains("store")
             || name.contains("atomic")

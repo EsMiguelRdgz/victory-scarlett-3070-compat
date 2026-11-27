@@ -198,3 +198,84 @@ fn sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly() {
         );
     }
 }
+
+/// F-02: MUBUF `buffer_load_dword` with `lds: true` writes directly into LDS
+/// (no VGPR destination). Because it has an observable memory side effect,
+/// lowering must surface `ShaderError::Unsupported` rather than silently
+/// dropping the instruction as a no-op.
+#[test]
+fn buffer_load_lds_is_rejected_not_silently_dropped() {
+    let mut words = Vec::new();
+    words.push(s_mov_b32(1, 0x80)); // s1 = 0
+    // s_load_dwordx4 s[8:11], s[0:1], 0 (input SRV)
+    words.extend([0xF408_0200, 0xFA00_0000]);
+    // s_load_dwordx4 s[12:15], s[0:1], 32 (output UAV)
+    words.extend([0xF408_0300, 0xFA00_0020]);
+    // s_mov_b32 m0, 0
+    words.push(s_mov_b32(124, 0x80));
+    // buffer_load_dword off, s[8:11], 0 lds:1 (op=0x0C, lds bit 16 in word0)
+    words.extend([0xE031_0000, 0x8002_0000]);
+    // v1 = 0; ds_read_b32 v0, v1; buffer_store_dword v0, s[12:15], 0
+    words.extend(v_mov_b32_lit(1, 0));
+    words.extend([0xD8D8_0000, 0x0000_0001]);
+    words.extend(buffer_store_dword(0, 12, 0));
+    words.push(S_ENDPGM);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (1 << 1) | (1 << 15), // 1 user SGPR, 512B LDS
+            threads: [1, 1, 1],
+        }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert!(
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| i.name() == "buffer_load_dword" && matches!(i.fields, Fields::Buffer { lds: true, .. })),
+        "fixture must decode buffer_load_dword with lds=true"
+    );
+
+    let err = build_compute_shader(&native)
+        .err()
+        .expect("buffer_load_dword with lds=true must not silently lower as Ok");
+    assert!(
+        matches!(err, crate::ShaderError::Unsupported { .. }),
+        "expected ShaderError::Unsupported, got {err:?}"
+    );
+}
