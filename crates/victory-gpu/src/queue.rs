@@ -47,15 +47,15 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses).
@@ -332,8 +332,8 @@ pub(crate) fn release_held(all: bool) {
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && fence.completed() < *value =>
                     {
                         break;
                     }
@@ -415,8 +415,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if let Err(fence) = crate::host::late_signal(fence, value) {
+                            fence.set(value);
                         }
                     }
                 }
@@ -732,13 +732,13 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal(crate::fence::FenceRef::retain(fence), value).is_ok() {
         return S_OK;
     }
     let _ = this;
@@ -777,7 +777,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -1376,5 +1376,73 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    /// P5-3: `queue::wait` and `queue::signal` must retain an owned COM
+    /// reference (`AddRef`) on queued guest fences until the queued operation
+    /// completes, and release it afterward (no UAF on early guest `Release`,
+    /// no refcount leak).
+    #[cfg(windows)]
+    #[test]
+    fn queued_fence_signal_and_wait_retain_guest_fence_reference() {
+        let mut q: This = std::ptr::null();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut f: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut f
+            ),
+            S_OK
+        );
+
+        let refcount = |obj: This| -> u32 {
+            // SAFETY: COM vtable slot 1 = AddRef, slot 2 = Release.
+            unsafe {
+                let vtbl = *(obj as *const *const *const ());
+                let add_ref: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(1));
+                let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+                let _ = add_ref(obj);
+                rel(obj)
+            }
+        };
+
+        assert_eq!(refcount(f), 1, "initial fence refcount must be 1");
+        assert_eq!(wait(q, f, 1), S_OK);
+        assert_eq!(signal(q, f, 2), S_OK);
+
+        let held_refs = refcount(f);
+        assert!(
+            held_refs >= 3,
+            "queued Wait and Signal must retain guest fence references (expected >= 3, got {held_refs})"
+        );
+
+        // Unblock the queued wait and drain the queued signal.
+        assert_eq!(crate::fence::signal(f, 1), S_OK);
+        assert_eq!(crate::fence::completed(f), 2);
+        assert_eq!(
+            refcount(f),
+            1,
+            "queued fence references must be released once drained (no leak)"
+        );
+
+        // Clean up queue and fence.
+        unsafe {
+            let vtbl_f = *(f as *const *const *const ());
+            let rel_f: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl_f.add(2));
+            assert_eq!(rel_f(f), 0);
+            let vtbl_q = *(q as *const *const *const ());
+            let rel_q: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl_q.add(2));
+            assert_eq!(rel_q(q), 0);
+        }
     }
 }
