@@ -1851,4 +1851,79 @@ mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_host_init_and_pending_mirror_have_no_lost_writes_or_deadlock() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                host::FAIL_FILL_NULL.set(false);
+            }
+        }
+        let _reset = Reset;
+        let Some(_) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let heap_ptr = test_shader_visible_heap(false, 64);
+        let h = heap(heap_ptr);
+        let start = h.start;
+
+        // Queue pending writes before host initialization.
+        for i in 0..8u64 {
+            mirror(start + i * 32);
+        }
+        assert_eq!(h.pending.lock().unwrap().len(), 8);
+
+        // Transient initialization failure must NOT drain pending or poison OnceLock.
+        host::FAIL_FILL_NULL.set(true);
+        assert!(h.host().is_none());
+        assert_eq!(
+            h.pending.lock().unwrap().len(),
+            8,
+            "failed Heap::host initialization must preserve pending descriptor writes"
+        );
+        host::FAIL_FILL_NULL.set(false);
+
+        // Race 4 initializer threads and 4 mirror threads concurrently.
+        let heap_addr = heap_ptr as usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let h = heap(heap_addr as This);
+                h.host().map(|ptr| std::ptr::from_ref(ptr) as usize)
+            }));
+            let b2 = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b2.wait();
+                for j in 0..8u64 {
+                    mirror(start + ((t as u64) * 8 + j) * 32);
+                }
+                None
+            }));
+        }
+
+        let mut host_ptrs = Vec::new();
+        for jh in handles {
+            if let Some(p) = jh.join().expect("worker thread must not panic") {
+                host_ptrs.push(p);
+            }
+        }
+        assert_eq!(host_ptrs.len(), 4, "all 4 initializer threads must observe an initialized HostHeap");
+        assert!(
+            host_ptrs.windows(2).all(|w| w[0] == w[1]),
+            "all concurrent callers must observe the exact same HostHeap instance"
+        );
+        assert!(
+            h.pending.lock().unwrap().is_empty(),
+            "all pending descriptor writes must be drained once HostHeap is published"
+        );
+
+        let release = slot::<extern "system" fn(This) -> u32>(heap_ptr, 0x10);
+        assert_eq!(release(heap_ptr), 0);
+    }
 }

@@ -2831,3 +2831,213 @@ fn guest_bindless_indices_are_isolated_from_dynamic_tables_on_warp() {
         );
     }
 }
+
+/// M3C-1R: Per-lane descriptor indexing (`Source::Fetched` via `global_load_dwordx4`
+/// + `fetched_index`) must isolate guest-originated bindless indices `>= USER_VIEW_COUNT`
+/// to the dedicated null slot (and raw twin null slot `raw | (raw - 1)` when `raw_views != 0`)
+/// per lane without leaking dynamic slots.
+#[test]
+fn per_lane_guest_bindless_indices_isolated_from_dynamic_slots_on_warp() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::shader::VIEW_LIMIT_HERE.set(None);
+            super::shader::RAW_VIEWS_HERE.set(None);
+        }
+    }
+    let _reset = Reset;
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+
+    let Ok(host) = Host::new(true) else {
+        eprintln!("VICTORY_UNAVAILABLE: WARP device required");
+        return;
+    };
+
+    // 4 threads (v0 = 0, 1, 2, 3):
+    // s0: ResourceHeap base (0), s1: 0
+    // s4: Table base (dynamic slot 4 * 32), s5: 0
+    // Each lane computes v1 = v0 << 5, fetches its descriptor via global_load_dwordx4 v[4:7], v1, s[0:1],
+    // reads dword 0 via buffer_load_dword, and stores to output UAV at v0 * 4.
+    let mut words = Vec::new();
+    words.push(s_mov_b32(1, 0x80)); // s1 = 0
+    words.push(s_mov_b32(5, 0x80)); // s5 = 0
+    words.push(0x3402_0085); // v_lshlrev_b32 v1, 5, v0
+    words.push(0xDC38_8000);
+    words.push(0x0400_0001); // global_load_dwordx4 v[4:7], v1, s[0:1]
+    words.extend_from_slice(&s_load_dwordx4_off(12, 4, 0)); // s[12:15] = table[0] output UAV
+    words.push(0x7E04_0280); // v_mov_b32 v2, 0
+    words.push(0xBF8C_0070); // s_waitcnt vmcnt(0) lgkmcnt(0)
+    // Standard RDNA2 waterfall loop over per-lane fetched descriptors in v[4:7].
+    words.push(0xBE94_037E); // s_mov_b32 s20, exec_lo
+    let loop_start = words.len();
+    words.push(0x7E10_0504); // v_readfirstlane_b32 s8, v4
+    words.push(0x7E12_0505); // v_readfirstlane_b32 s9, v5
+    words.push(0x7E14_0506); // v_readfirstlane_b32 s10, v6
+    words.push(0x7E16_0507); // v_readfirstlane_b32 s11, v7
+    words.push(0xD4E2_0015);
+    words.push(0x0002_0808); // v_cmp_eq_u64_e64 s21, s[8:9], v[4:5]
+    words.push(0xD4E2_0016);
+    words.push(0x0002_0C0A); // v_cmp_eq_u64_e64 s22, s[10:11], v[6:7]
+    words.push(0x8715_1615); // s_and_b32 s21, s21, s22
+    words.push(0xBE95_3C15); // s_and_saveexec_b32 s21, s21
+    // buffer_load_dword v3, v2, s[8:11], 0 offen
+    words.extend_from_slice(&[
+        (0x38 << 26) | (0x0C << 18) | (1 << 12),
+        (0x80 << 24) | ((8u32 >> 2) << 16) | (3u32 << 8) | 2u32,
+    ]);
+    words.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
+    words.push(0x897E_157E); // s_xor_b32 exec_lo, exec_lo, s21
+    let rel = (loop_start as i32) - (words.len() as i32 + 1);
+    words.push(0xBF89_0000 | ((rel as i16 as u16) as u32)); // s_cbranch_execnz loop_start
+    words.push(0xBEFE_0314); // s_mov_b32 exec_lo, s20
+    // v2 = v0 << 2 (byte offset = lane * 4)
+    words.push(0x3404_0082); // v_lshlrev_b32 v2, 2, v0
+    // buffer_store_dword v3, v2, s[12:15], 0 offen (RDNA2 MUBUF op 0x1C)
+    words.extend_from_slice(&[
+        (0x38 << 26) | (0x1C << 18) | (1 << 12),
+        (0x80 << 24) | ((12u32 >> 2) << 16) | (3u32 << 8) | 2u32,
+    ]);
+    words.push(S_ENDPGM);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 12,
+        layout: vec![
+            RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 1,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [4, 1, 1],
+        }),
+        code,
+    };
+
+    let lane0_data = [0x1111_1111u32; 4];
+    let lane1_data = [0x2222_2222u32; 4];
+    let dyn2_data = [0xDEAD_BEEFu32; 4];
+    let dyn3_data = [0xBEEF_CAFEu32; 4];
+    let null_data = [0u32; 4];
+
+    for raw_base in [0u32, 16u32] {
+        super::shader::VIEW_LIMIT_HERE.set(Some(15));
+        super::shader::RAW_VIEWS_HERE.set(Some(raw_base));
+
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+            half_views: lowered.half_views,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        assert!(
+            shader
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(super::USER_VIEW_COUNT)),
+            "raw_base={raw_base}: per-lane ResourceHeap shader must request USER_VIEW_COUNT"
+        );
+
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("raw_base={raw_base}: compute_pipeline failed: {e}"));
+
+        let total = if raw_base == 0 { 16 } else { 32 };
+        let mut views = Vec::with_capacity(total);
+        for slot in 0..total {
+            let base = if raw_base != 0 && slot >= raw_base as usize {
+                slot - raw_base as usize
+            } else {
+                slot
+            };
+            let v = match base {
+                0 => View::Buffer { data: &lane0_data, stride: super::host::Stride::Raw },
+                1 => View::Buffer { data: &lane1_data, stride: super::host::Stride::Raw },
+                2 => View::Buffer { data: &dyn2_data, stride: super::host::Stride::Raw },
+                3 => View::Buffer { data: &dyn3_data, stride: super::host::Stride::Raw },
+                4 if slot == (4 | raw_base as usize) => View::RawUav(4),
+                _ => View::Buffer { data: &null_data, stride: super::host::Stride::Raw },
+            };
+            views.push(v);
+        }
+
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match u.root {
+                RootType::ResourceHeap => 0,
+                RootType::Table => 4 * 32,
+                RootType::Other(k) if k == super::USER_VIEW_COUNT => 2, // guest_count = 2
+                _ => 0,
+            };
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("raw_base={raw_base}: dispatch failed: {e}"));
+        assert_eq!(
+            out[0],
+            [0x1111_1111, 0x2222_2222, 0, 0],
+            "raw_base={raw_base}: lanes 0..1 must read valid guest slots while lanes 2..3 (>= guest_count=2) must resolve to null, not dynamic slots"
+        );
+    }
+}
