@@ -665,6 +665,7 @@ pub(crate) fn constant_slot(
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
+        bump_descriptor_generation();
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
@@ -1224,8 +1225,23 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Monotonic generation bumped whenever a host descriptor slot is unmade,
+/// a guest resource is forgotten, or a shader-visible heap is dropped.
+/// Checked by `draw::State` memoization so stale memos never span heap or
+/// resource generations.
+static DESCRIPTOR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn descriptor_generation() -> u64 {
+    DESCRIPTOR_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn bump_descriptor_generation() {
+    DESCRIPTOR_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    bump_descriptor_generation();
     #[cfg(windows)]
     WAITING
         .lock()

@@ -2661,6 +2661,7 @@ impl HostHeap {
         self.clear_twin(index);
         self.write_stride(index, 0);
         self.keep(index, None);
+        super::bump_descriptor_generation();
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with

@@ -617,15 +617,15 @@ pub(crate) struct State {
     /// (0: it has none yet).
     recording: u64,
     /// (Fox T, `VICTORY_BIND_SAME`) What the last whole bind was made from,
-    /// and the tested-depth answer it left ([`BindKey`]).
-    last_bind: Option<(BindKey, (usize, bool))>,
+    /// the descriptor generation it saw, and the tested-depth answer it left ([`BindKey`]).
+    last_bind: Option<(BindKey, u64, (usize, bool))>,
     /// (Fox T, `VICTORY_TABLE_MEMO`) Table entries made readable in this
-    /// list, by what they are: the epoch the list had after it, and whether it
-    /// read the depth target the draw tests ([`State::entry_begin`]).
-    entry_memo: std::collections::HashMap<EntryKey, (u64, bool, Seen), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// list, by what they are: the epoch the list had after it, the descriptor
+    /// generation it saw, and whether it read the depth target the draw tests ([`State::entry_begin`]).
+    entry_memo: std::collections::HashMap<EntryKey, (u64, u64, bool, Seen), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// (Fox T, `VICTORY_TABLE_MEMO`) Root views brought up to date in this
-    /// list: (address, kind) -> (epoch after, host address).
-    view_memo: std::collections::HashMap<(u64, u8), (u64, Option<u64>), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// list: (address, kind) -> (epoch after, descriptor generation, host address).
+    view_memo: std::collections::HashMap<(u64, u8), (u64, u64, Option<u64>), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// (Fox T, diagnostics) New tables' (slot count, descriptors' hash) in this list.
     #[cfg(feature = "diagnostics")]
     fresh_contents: std::collections::HashSet<(u32, u64)>,
@@ -1186,6 +1186,7 @@ impl State {
         self.fresh_tables.clear();
         self.entry_memo.clear();
         self.view_memo.clear();
+        self.last_bind = None;
         #[cfg(feature = "diagnostics")]
         self.fresh_contents.clear();
         self.recording = 0;
@@ -2043,6 +2044,15 @@ impl State {
         // start a fresh `recording` epoch for `HostHeap::make_listed_in` to
         // independently pin every referenced resource on the new list.
         self.recording = 0;
+        // P2-3: clear all per-list memoization caches across cut-list replay so
+        // the new `HostList` (starting at epoch 0) never inherits stale hits
+        // from the pre-cut list.
+        self.fresh_tables.clear();
+        self.entry_memo.clear();
+        self.view_memo.clear();
+        self.last_bind = None;
+        #[cfg(feature = "diagnostics")]
+        self.fresh_contents.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2535,9 +2545,11 @@ impl State {
         // nothing changed in the list since: nothing to record.
         let key = if bind_same() != 0 { self.bind_key(list, p, compute) } else { None };
         if let Some(k) = key {
+            let dgen = crate::descriptor::descriptor_generation();
             same_count(0);
-            if let Some((last, tested)) = self.last_bind
+            if let Some((last, last_gen, tested)) = self.last_bind
                 && last == k
+                && last_gen == dgen
             {
                 same_count(1);
                 if bind_same() == 1 {
@@ -2587,7 +2599,12 @@ impl State {
     /// (Fox T, `VICTORY_BIND_SAME`) After a whole bind: its key as the list
     /// is now (the bind's own changes included), and its tested-depth answer.
     fn remember_bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool, done: bool) {
-        self.last_bind = if done { self.bind_key(list, p, compute).map(|k| (k, TESTED_DEPTH.get())) } else { None };
+        let dgen = crate::descriptor::descriptor_generation();
+        self.last_bind = if done {
+            self.bind_key(list, p, compute).map(|k| (k, dgen, TESTED_DEPTH.get()))
+        } else {
+            None
+        };
     }
 
     /// (Fox T, `VICTORY_BIND_SAME`) The key of a bind of `p`, if its work
@@ -4943,7 +4960,11 @@ impl State {
     /// changed in the list since; what it does then (its views, refreshes,
     /// texture states, twins) is all done, and every change bumps the epoch.
     fn entry_begin(&mut self, list: &HostList, handle: u64, kind: ResourceType) -> EntryMemo {
-        if table_memo() == 0 {
+        self.entry_begin_mode(list, handle, kind, table_memo())
+    }
+
+    fn entry_begin_mode(&mut self, list: &HostList, handle: u64, kind: ResourceType, mode: u8) -> EntryMemo {
+        if mode == 0 {
             return EntryMemo::Off;
         }
         // SAFETY: a descriptor slot in title memory, as `tables` reads it.
@@ -4951,17 +4972,18 @@ impl State {
         let tested = TESTED_DEPTH.get();
         let key = (handle, bytes, kind, STORES.get(), tested.0);
         let epoch = list.epoch();
+        let dgen = crate::descriptor::descriptor_generation();
         memo_count(0);
         let (hit, depth_hit) = match self.entry_memo.get(&key) {
             None => {
                 memo_count(9);
                 (false, false)
             }
-            Some(&(e, _, _)) if e != epoch => {
+            Some(&(e, g, _, _)) if e != epoch || g != dgen => {
                 memo_count(10);
                 (false, false)
             }
-            Some(&(_, depth, seen)) if copy_stands(seen, handle) => (true, depth),
+            Some(&(_, _, depth, seen)) if copy_stands(seen, handle) => (true, depth),
             Some(_) => {
                 memo_count(11);
                 (false, false)
@@ -4969,7 +4991,7 @@ impl State {
         };
         if hit {
             memo_count(1);
-            if table_memo() == 1 {
+            if mode == 1 {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
                 }
@@ -5012,9 +5034,10 @@ impl State {
         if self.entry_memo.len() >= 1 << 16 {
             self.entry_memo.clear();
         }
+        let dgen = crate::descriptor::descriptor_generation();
         match view.and_then(memo_copy) {
             Some(seen) => {
-                self.entry_memo.insert(key, (list.epoch(), depth, seen));
+                self.entry_memo.insert(key, (list.epoch(), dgen, depth, seen));
             }
             None => {
                 memo_count(12);
@@ -5031,9 +5054,10 @@ impl State {
         }
         let key = (address, u8::from(srv));
         let epoch = list.epoch();
+        let dgen = crate::descriptor::descriptor_generation();
         memo_count(5);
-        let known = self.view_memo.get(&key).copied().filter(|&(e, _)| e == epoch);
-        if let Some((_, gpu)) = known {
+        let known = self.view_memo.get(&key).copied().filter(|&(e, g, _)| e == epoch && g == dgen);
+        if let Some((_, _, gpu)) = known {
             memo_count(6);
             if table_memo() == 1 {
                 return gpu;
@@ -5041,7 +5065,7 @@ impl State {
         }
         let steps = list.deferred_steps();
         let gpu = root_view(list, address, srv);
-        if let Some((_, was)) = known {
+        if let Some((_, _, was)) = known {
             if list.epoch() != epoch || list.deferred_steps() != steps {
                 memo_count(7);
             }
@@ -5052,7 +5076,7 @@ impl State {
         if self.view_memo.len() >= 1 << 14 {
             self.view_memo.clear();
         }
-        self.view_memo.insert(key, (list.epoch(), gpu));
+        self.view_memo.insert(key, (list.epoch(), crate::descriptor::descriptor_generation(), gpu));
         gpu
     }
 
@@ -5065,15 +5089,16 @@ impl State {
             return false;
         }
         let epoch = list.epoch();
+        let dgen = crate::descriptor::descriptor_generation();
         memo_count(5);
-        let known = self.view_memo.get(&key).is_some_and(|&(e, _)| e == epoch);
+        let known = self.view_memo.get(&key).is_some_and(|&(e, g, _)| e == epoch && g == dgen);
         if !known {
             // The caller does it: a refresh and a declared write are steps
             // of their own, no change of the epoch.
             if self.view_memo.len() >= 1 << 14 {
                 self.view_memo.clear();
             }
-            self.view_memo.insert(key, (epoch, None));
+            self.view_memo.insert(key, (epoch, dgen, None));
             return false;
         }
         memo_count(6);
@@ -5285,11 +5310,13 @@ impl State {
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
+                let dgen = crate::descriptor::descriptor_generation();
                 // This reader had it brought up to date, and nothing in the
-                // list changed since: nothing to do again.
+                // list or descriptor generation changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
                     && known.epoch == list.epoch()
+                    && known.dgen == dgen
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -5334,8 +5361,10 @@ impl State {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     let epoch = list.epoch();
-                    if known.epoch != epoch {
+                    let dgen = crate::descriptor::descriptor_generation();
+                    if known.epoch != epoch || known.dgen != dgen {
                         known.epoch = epoch;
+                        known.dgen = dgen;
                         known.ready.clear();
                     }
                     if known.ready.len() < 16 {
@@ -5370,7 +5399,15 @@ impl State {
                     cross_frame_seen(table, n, key.2);
                 }
             }
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(
+                key,
+                FreshTable {
+                    first,
+                    epoch: 0,
+                    dgen: crate::descriptor::descriptor_generation(),
+                    ready: Vec::new(),
+                },
+            );
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -6427,6 +6464,9 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
+    /// The descriptor generation ([`crate::descriptor::descriptor_generation`])
+    /// at which `ready` was recorded.
+    dgen: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
 }
 
@@ -7334,6 +7374,91 @@ mod tests {
             oversized_and_fragmented_dynamic_tables_fail_closed();
             failed_bound_heap_rejects_fallback_substitution();
         });
+    }
+
+    /// P2-3: Per-list descriptor and table memoization must not span cut-list
+    /// replay (`State::replay`) or external descriptor/resource invalidation
+    /// (`HostHeap::unmake` / `descriptor::forget` / `Heap::drop`).
+    #[test]
+    fn memo_invalidated_across_cut_replay_and_descriptor_generation() {
+        use super::{EntryMemo, FreshTable, State};
+        use crate::object::This;
+        use victory_shader::ResourceType;
+        let Some(host) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let list0 = host.new_list().expect("host list 0");
+        let list1 = host.new_list().expect("host list 1");
+
+        let slot_bytes = Box::new([0x1122_3344_5566_7788u64; 4]);
+        let handle = std::ptr::from_ref(&*slot_bytes) as u64;
+        let view = crate::descriptor::View::Constant(0x1000, 256);
+
+        let mut state = State::default();
+        // Record an entry on list0 at epoch 0.
+        let memo0 = state.entry_begin_mode(&list0, handle, ResourceType::Cbv, 1);
+        assert!(matches!(memo0, EntryMemo::Do { .. }), "initial entry must miss memo");
+        state.entry_end(&list0, memo0, Some(&view));
+        assert_eq!(state.entry_memo.len(), 1);
+        state.view_memo.insert((0x2000, 1), (list0.epoch(), crate::descriptor::descriptor_generation(), Some(0x3000)));
+        state.fresh_tables.insert(
+            (handle, 1, 0xdead_beef),
+            FreshTable {
+                first: 16,
+                epoch: list0.epoch(),
+                dgen: crate::descriptor::descriptor_generation(),
+                ready: vec![((1, 0, false, 0), false)],
+            },
+        );
+
+        // Same list0, same epoch, same descriptor generation -> memo hits.
+        let hit0 = state.entry_begin_mode(&list0, handle, ResourceType::Cbv, 1);
+        assert!(matches!(hit0, EntryMemo::Skip), "same list/epoch/generation must hit memo");
+
+        // Cut-list replay onto a new HostList (also at epoch 0!) must clear all memos.
+        state.replay(&list1);
+        assert!(state.entry_memo.is_empty(), "State::replay must clear entry_memo");
+        assert!(state.view_memo.is_empty(), "State::replay must clear view_memo");
+        assert!(state.fresh_tables.is_empty(), "State::replay must clear fresh_tables");
+        assert!(state.last_bind.is_none(), "State::replay must clear last_bind");
+
+        let after_replay = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(
+            matches!(after_replay, EntryMemo::Do { .. }),
+            "memo must miss after State::replay even when new HostList has epoch 0"
+        );
+        state.entry_end(&list1, after_replay, Some(&view));
+
+        // Same list1, same epoch -> hits before invalidation.
+        let hit1 = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(matches!(hit1, EntryMemo::Skip), "memo must hit on list1 before invalidation");
+
+        // External resource/slot invalidation (`descriptor::forget`, `HostHeap::unmake`,
+        // `Heap::drop`) bumps descriptor generation; same list1, same epoch, identical
+        // guest bytes must now MISS the memo.
+        crate::descriptor::forget(0xfeed_face);
+        let after_forget = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(
+            matches!(after_forget, EntryMemo::Do { .. }),
+            "memo must miss after descriptor::forget even with unchanged epoch and guest bytes"
+        );
+        state.entry_end(&list1, after_forget, Some(&view));
+
+        // Heap drop also bumps descriptor generation.
+        let hit2 = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(matches!(hit2, EntryMemo::Skip));
+        let heap = crate::descriptor::test_shader_visible_heap(false, 16);
+        let release = crate::object::slot::<extern "system" fn(This) -> u32>(heap, 0x10);
+        assert_eq!(release(heap), 0);
+        let after_heap_drop = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(
+            matches!(after_heap_drop, EntryMemo::Do { .. }),
+            "memo must miss after shader-visible Heap::drop"
+        );
+
+        list0.close();
+        list1.close();
     }
 }
 
