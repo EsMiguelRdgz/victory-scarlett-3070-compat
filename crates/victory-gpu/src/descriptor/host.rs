@@ -2891,13 +2891,24 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = at.saturating_add(n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        let end = {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let end = at.saturating_add(n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                let given = slots.iter().filter(|taken| **taken).count() as u32;
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                slots.fill(false);
+                end
+            } else {
+                return;
+            }
+        };
+        // P2-1: release any resource pinned in the freed dynamic slots so
+        // recycled slots (including `make_listed_in` batched writes) cannot
+        // leak stale `ID3D12Resource` references.
+        for i in at as usize..end {
+            self.keep(self.count + i as u32, None);
         }
     }
 

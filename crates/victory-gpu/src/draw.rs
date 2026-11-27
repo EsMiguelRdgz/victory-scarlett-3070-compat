@@ -2034,6 +2034,10 @@ impl State {
         self.given = [Vec::new(), Vec::new()];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        // P2-1: a cut list continues on a brand-new `HostList`, so it must
+        // start a fresh `recording` epoch for `HostHeap::make_listed_in` to
+        // independently pin every referenced resource on the new list.
+        self.recording = 0;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -7219,6 +7223,100 @@ mod tests {
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(view_heap_ptr, 0x10);
         assert_eq!(release(view_heap_ptr), 0);
         assert_eq!(release(sampler_heap_ptr), 0);
+    }
+
+    #[test]
+    fn cut_list_replay_resets_recording_epoch_and_retains_resources() {
+        use windows::core::Interface;
+        let Some(host_dev) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let part0 = host_dev.new_list().expect("part0");
+        let part1 = host_dev.new_list().expect("part1");
+        let heap_ptr = crate::descriptor::test_shader_visible_heap(false, 64);
+        let heap = crate::descriptor::heap(heap_ptr);
+        let host_heap = heap.host().expect("host view heap");
+        let tex = crate::resource::test_uav_texture();
+        let copy = crate::resource::host_copy(tex).expect("host copy");
+
+        // Record an SRV of `tex` in guest slot 0.
+        crate::descriptor::create_srv(std::ptr::null(), tex, std::ptr::null(), heap.start);
+        let words = crate::descriptor::record_at(heap.start).expect("view record");
+
+        let slot0 = host_heap.dynamic(1).expect("dyn slot 0");
+        let slot1 = host_heap.dynamic(1).expect("dyn slot 1");
+
+        let mut state = super::State::default();
+        state.recording = 900_001;
+        let mut batch0 = crate::descriptor::host::CopyBatch::default();
+        assert!(
+            host_heap
+                .make_listed_batched(state.recording, words, slot0, &mut batch0)
+                .is_some()
+        );
+        assert_eq!(batch0.keep.len(), 1, "part0 must capture the view's resource");
+        for r in batch0.keep.drain(..) {
+            part0.keep(&r);
+        }
+
+        // Cut the command list onto `part1` via `State::replay`.
+        state.replay(&part1);
+        assert_eq!(
+            state.recording, 0,
+            "State::replay must reset recording epoch so part1 independently retains resources"
+        );
+        state.recording = 900_002;
+        let mut batch1 = crate::descriptor::host::CopyBatch::default();
+        assert!(
+            host_heap
+                .make_listed_batched(state.recording, words, slot1, &mut batch1)
+                .is_some()
+        );
+        assert_eq!(
+            batch1.keep.len(),
+            1,
+            "part1 must independently capture the view's resource after replay"
+        );
+        assert_eq!(
+            batch1.keep[0].as_raw(),
+            copy.texture.as_raw(),
+            "part1 must retain the exact native ID3D12Resource"
+        );
+        for r in batch1.keep.drain(..) {
+            part1.keep(&r);
+        }
+
+        // Reset part0 (simulating part0 completing first): part1 must STILL keep `tex` alive.
+        let refs_before_part0_reset = crate::host::references(&copy.texture);
+        part0.close();
+        host_dev.execute(&[&part0]);
+        part0.reset();
+        let refs_after_part0_reset = crate::host::references(&copy.texture);
+        assert!(
+            refs_after_part0_reset < refs_before_part0_reset,
+            "part0 reset drops part0's pin"
+        );
+        assert!(
+            refs_after_part0_reset >= 2,
+            "part1 must still pin the resource after part0 resets (refs={refs_after_part0_reset})"
+        );
+
+        // Execute and reset part1 cleanly.
+        part1.close();
+        host_dev.execute(&[&part1]);
+        part1.reset();
+
+        // Verify HostHeap::release clears pinned slot references.
+        host_heap.make_at(slot0, &crate::descriptor::view(heap.start).unwrap());
+        host_heap.release(slot0, 1);
+        host_heap.release(slot1, 1);
+
+        drop(copy);
+        let release_tex = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(tex, 0x10);
+        assert_eq!(release_tex(tex), 0);
+        let release_heap = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_ptr, 0x10);
+        assert_eq!(release_heap(heap_ptr), 0);
     }
 
     #[test]
