@@ -31,6 +31,72 @@ pub(crate) fn dynamic_drops() -> u64 {
     DYNAMIC_DROPS.load(Ordering::Relaxed)
 }
 
+/// Returns `(need_view_heap, need_sampler_heap)` for a translated shader.
+///
+/// The 1-descriptor fallback heaps (`Host::fallback_view_heap` and
+/// `Host::fallback_sampler_heap`) exist only to satisfy D3D12's directly-indexed
+/// root signature requirement when a shader does not access that heap. Any
+/// shader that accesses `ResourceHeap` (which clamps out-of-range indices to
+/// `view_heap_limit()`), view tables, or `SamplerHeap` / sampler tables must
+/// have a full-capacity host heap bound instead of a 1-descriptor fallback.
+fn shader_heap_requirements(
+    host: &victory_shader::emit::HostShader,
+    used: &[UsedResource],
+) -> (bool, bool) {
+    use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, USER_VIEW_COUNT};
+
+    let mut need_view = host.root_srvs.iter().any(|&s| {
+        s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_MEMORY
+    });
+    let mut need_sampler = false;
+
+    for u in used {
+        if u.root == RootType::Table {
+            if u.kind == ResourceType::Sampler {
+                need_sampler = true;
+            } else {
+                need_view = true;
+            }
+        }
+    }
+
+    for u in &host.user_data {
+        match u.root {
+            RootType::ResourceHeap => need_view = true,
+            RootType::Other(k) if k == USER_VIEW_COUNT => need_view = true,
+            RootType::SamplerHeap => need_sampler = true,
+            RootType::Table => {
+                let sampler_only = used
+                    .iter()
+                    .any(|r| r.root == RootType::Table && r.slot == u.slot && r.kind == ResourceType::Sampler)
+                    && !used
+                        .iter()
+                        .any(|r| r.root == RootType::Table && r.slot == u.slot && r.kind != ResourceType::Sampler);
+                if sampler_only {
+                    need_sampler = true;
+                } else {
+                    need_view = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (need_view, need_sampler)
+}
+
+fn pipeline_heap_requirements(p: &HostPipeline) -> (bool, bool) {
+    let mut need_view = false;
+    let mut need_sampler = false;
+    for stage in &p.stages {
+        let t = stage.translated();
+        let (v, s) = shader_heap_requirements(&t.host, &t.used);
+        need_view |= v;
+        need_sampler |= s;
+    }
+    (need_view, need_sampler)
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -2552,9 +2618,31 @@ impl State {
     ///
     /// When the guest bound a heap (`self.heaps[i] != 0`) whose host heap
     /// failed initialization (`host() == None`), refuses to substitute a
-    /// fallback heap and returns `false` so the draw is dropped. Fallback
-    /// heaps are used only when the guest did not bind a heap of that kind.
-    fn bind_descriptor_heaps(&mut self, list: &HostList) -> bool {
+    /// fallback heap and returns `false` so the draw is dropped. When a
+    /// shader accesses a heap (`need_view` / `need_sampler`) and no guest heap
+    /// of that kind is bound (`self.heaps[i] == 0`), refuses the 1-descriptor
+    /// fallback heap (whose capacity cannot match `view_heap_limit()` or
+    /// sampler indices) and returns `false`. Fallback heaps are bound only
+    /// when the guest did not bind a heap of that kind and the shader does
+    /// not access it.
+    fn bind_descriptor_heaps(
+        &mut self,
+        list: &HostList,
+        need_view: bool,
+        need_sampler: bool,
+    ) -> bool {
+        if need_view && self.heaps[0] == 0 {
+            once!(
+                "a shader accesses the view heap without a bound guest view heap: refusing 1-descriptor fallback heap and dropping draw"
+            );
+            return false;
+        }
+        if need_sampler && self.heaps[1] == 0 {
+            once!(
+                "a shader accesses the sampler heap without a bound guest sampler heap: refusing 1-descriptor fallback heap and dropping draw"
+            );
+            return false;
+        }
         if self.host_heaps_set && self.host_heaps == self.heaps {
             return true;
         }
@@ -2630,7 +2718,8 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
-        if !self.bind_descriptor_heaps(list) {
+        let (need_view, need_sampler) = pipeline_heap_requirements(p);
+        if !self.bind_descriptor_heaps(list, need_view, need_sampler) {
             return false;
         }
         // The depth target a draw only tests, for the views of it that the
@@ -6824,7 +6913,7 @@ mod tests {
         let mut state = super::State::default();
         state.set_heaps(&[heap_ptr]);
         assert!(
-            !state.bind_descriptor_heaps(&host_list),
+            !state.bind_descriptor_heaps(&host_list, true, false),
             "bound guest heap with failed host initialization must reject fallback substitution"
         );
         assert!(
@@ -6836,21 +6925,101 @@ mod tests {
         // (not permanently poisoned by OnceLock) and bind cleanly.
         crate::descriptor::host::FAIL_FILL_NULL.set(false);
         assert!(
-            state.bind_descriptor_heaps(&host_list),
+            state.bind_descriptor_heaps(&host_list, true, false),
             "heap must recover after transient initialization failure"
         );
         assert!(state.host_heaps_set);
 
-        // When no guest heap is bound (heaps == [0, 0]), fallback heaps remain permitted.
+        // When no guest heap is bound (heaps == [0, 0]), fallback heaps remain permitted
+        // only when the shader does not access them.
         let mut unbound = super::State::default();
         assert!(
-            unbound.bind_descriptor_heaps(&host_list),
-            "unbound descriptor heaps should bind fallback heaps"
+            unbound.bind_descriptor_heaps(&host_list, false, false),
+            "unbound descriptor heaps should bind fallback heaps when shaders do not access them"
         );
         assert!(unbound.host_heaps_set);
 
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_ptr, 0x10);
         assert_eq!(release(heap_ptr), 0);
+    }
+
+    #[test]
+    fn fallback_heap_rejected_when_shader_accesses_heap_and_allowed_otherwise() {
+        let Some(host_dev) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let host_list = host_dev.new_list().expect("host list");
+
+        let empty_shader = || victory_shader::emit::HostShader {
+            stage: victory_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+        };
+
+        // 1. Shader accessing neither heap -> (false, false).
+        let plain = empty_shader();
+        assert_eq!(super::shader_heap_requirements(&plain, &[]), (false, false));
+
+        // 2. Shader accessing ResourceHeap / USER_VIEW_COUNT -> (true, false).
+        let mut bindless = empty_shader();
+        bindless.user_data.push(victory_shader::emit::UserData {
+            index: 0,
+            slot: 0,
+            root: victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_COUNT),
+            dword: 0,
+        });
+        assert_eq!(super::shader_heap_requirements(&bindless, &[]), (true, false));
+
+        // 3. Shader accessing SamplerHeap -> (false, true).
+        let mut sampler_only = empty_shader();
+        sampler_only.user_data.push(victory_shader::emit::UserData {
+            index: 0,
+            slot: 0,
+            root: victory_shader::RootType::SamplerHeap,
+            dword: 0,
+        });
+        assert_eq!(super::shader_heap_requirements(&sampler_only, &[]), (false, true));
+
+        // 4. Binding decision: unbound state allows fallback for (false, false),
+        //    then MUST STILL REJECT (true, false) and (false, true) even after
+        //    host_heaps_set was cached for [0, 0]!
+        let mut state = super::State::default();
+        assert!(
+            state.bind_descriptor_heaps(&host_list, false, false),
+            "fallback heaps must remain allowed when shader accesses neither heap"
+        );
+        assert!(
+            !state.bind_descriptor_heaps(&host_list, true, false),
+            "shader accessing view heap without bound guest view heap must reject 1-descriptor fallback heap"
+        );
+        assert!(
+            !state.bind_descriptor_heaps(&host_list, false, true),
+            "shader accessing sampler heap without bound guest sampler heap must reject 1-descriptor fallback heap"
+        );
+
+        // 5. Binding a real guest view heap satisfies (true, false) (with fallback sampler heap),
+        //    while still rejecting (true, true) until a guest sampler heap is bound.
+        let view_heap = crate::descriptor::test_shader_visible_heap(false, 64);
+        state.set_heaps(&[view_heap]);
+        assert!(
+            state.bind_descriptor_heaps(&host_list, true, false),
+            "bound guest view heap must satisfy view-accessing shader"
+        );
+        assert!(
+            !state.bind_descriptor_heaps(&host_list, true, true),
+            "missing guest sampler heap must still reject sampler-accessing shader"
+        );
+
+        let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(view_heap, 0x10);
+        assert_eq!(release(view_heap), 0);
     }
 
     #[test]
