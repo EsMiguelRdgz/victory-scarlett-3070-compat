@@ -15,6 +15,7 @@ or sound.
 | Original `target\release\victory.exe` | SHA-256 `291b9467d6471bef636cbd5fd91d7925cfdee858d49d52caf1cc214589ca5f6a`, 11,432,448 bytes, left untouched. It was **not** checked that this exe was built from `707d7d9` |
 | History | All 637 upstream commits, with their authors, plus GPL-3.0-or-later `LICENSE` |
 | Build output | `G:\victory-build\target` (separate, so the original `target\` stays as it was) |
+| New release `victory.exe` | built from `795c676` (same source as the report commit `8fbb0ba`): SHA-256 `cfb459768e004e0f168a29970ae984f2728d57fb5226e8f7d5dde92e17ef2b8e`, at `G:\victory-build\target\release\victory.exe`. Not run against any title |
 
 ## Tests
 
