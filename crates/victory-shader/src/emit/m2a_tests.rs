@@ -801,3 +801,147 @@ fn packed_and_mix_f16_honor_f16_nearest() {
     assert_eq!(out[0][0], 0x4202_4202, "v_pk_add_f16: got {:#010x}", out[0][0]);
     assert_eq!(out[0][1] & 0xFFFF, 0x4202, "v_fma_mixlo_f16: got {:#06x}", out[0][1] & 0xFFFF);
 }
+
+/// F-11a: AMD RDNA 2 ISA MIMG `_O` packs 6-bit signed texel offsets as:
+///   X in bits [5:0], Y in bits [13:8], Z in bits [21:16].
+/// 3D texture samples (`dim = 2`) must extract and pass the Z offset.
+#[test]
+fn image_sample_lz_o_3d_applies_z_texel_offset() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    let cases: &[(u32, f32)] = &[
+        // Base texel (1, 1, 1) -> 1 + 4 + 16 = 21.0
+        (0x0001_0000, 37.0), // offset (0, 0, +1) -> (1, 1, 2) = 37.0
+        (0x003F_0000, 5.0),  // offset (0, 0, -1) -> (1, 1, 0) = 5.0
+        (0x0002_3F01, 50.0), // offset (+1, -1, +2) -> (2, 0, 3) = 50.0
+    ];
+
+    let mut words = vec![
+        s_mov_b32(1, 0x80), // s1 = 0
+        s_mov_b32(3, 0x80), // s3 = 0
+        0xF40C_0400,
+        0xFA00_0000, // 3D SRV to s[16:23] from s[0:1]
+        0xF408_0300,
+        0xFA00_0020, // output RawUav to s[12:15] from s[0:1]+32
+        0xF408_0601,
+        0xFA00_0000, // sampler to s[24:27] from s[2:3]
+    ];
+
+    let coord = (1.5f32 / 4.0f32).to_bits();
+    for (idx, &(off_word, _)) in cases.iter().enumerate() {
+        words.extend(v_mov_b32_lit(0, off_word));
+        words.extend(v_mov_b32_lit(1, coord));
+        words.extend(v_mov_b32_lit(2, coord));
+        words.extend(v_mov_b32_lit(3, coord));
+        // MIMG image_sample_lz_o (op=0x37), dim=2 (3D: 2<<3=0x10), dmask=1 (R: 0x100)
+        // vdata=v10, vaddr=v0, srsrc=s[16:23], ssamp=s[24:27]
+        words.extend([0xF000_0110 | (0x37u32 << 18), 0x00C4_0A00]);
+        words.extend(buffer_store_dword(10, 12, (idx * 4) as u16));
+    }
+    words.push(S_ENDPGM);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Sampler,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 3 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+
+    let (shader, _) = build_compute_shader(&native).expect("lower");
+    validate_dxil(&shader.dxil);
+
+    let mut texels = Vec::with_capacity(64);
+    for z in 0..4u32 {
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                texels.push([(x + 4 * y + 16 * z) as f32, 0.0, 0.0, 1.0]);
+            }
+        }
+    }
+    let sampler = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        MaxAnisotropy: 1,
+        ..Default::default()
+    };
+
+    let host = Host::new(true).expect("WARP SM 6.6 device");
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))],
+                views: &[View::Texture3D(4, 4, 4, &texels), View::RawUav(cases.len() as u32)],
+                samplers: &[sampler],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+
+    for (idx, &(off_word, expected)) in cases.iter().enumerate() {
+        let got = f32::from_bits(out[0][idx]);
+        assert_eq!(
+            got, expected,
+            "case {idx} (offset={off_word:#010x}): got {got}, expected {expected}"
+        );
+    }
+}

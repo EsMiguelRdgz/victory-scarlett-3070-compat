@@ -11751,7 +11751,7 @@ impl<'a> Lower<'a> {
             }
             if offset_word && offsets > 0 {
                 let w = addr_val(self, 0)?;
-                for (k, at) in [(0, 26), (1, 18)].into_iter().take(offsets.min(2)) {
+                for (k, at) in [(0, 26), (1, 18), (2, 10)].into_iter().take(offsets.min(3)) {
                     // Bits at..at+5 sign-extended: shift up, then down.
                     let left = self.s.m.i32(at);
                     let t = self.s.m.bin(c, Bin::Shl, w, left);
@@ -11850,7 +11850,7 @@ impl<'a> Lower<'a> {
                                 let x = (w >> (8 * k) & 0x3F) as i32;
                                 if x >= 32 { x - 64 } else { x }
                             };
-                            let n = offsets.min(2);
+                            let n = offsets.min(3);
                             if (0..n).all(|k| (-8..=7).contains(&field(k))) {
                                 for (k, o) in os.iter_mut().enumerate().take(n) {
                                     *o = self.s.m.i32(field(k) as u32);
