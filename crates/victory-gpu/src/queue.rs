@@ -169,12 +169,9 @@ fn submit_cut(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
-        // They have run: their descriptor tables' slots are free again, as
-        // on the path without cuts ([`execute`]). This path replaced that
-        // one without the call, so the lists that run at once kept their
-        // slots until the title's reset and the ring ran out as before
-        // (run 45: 3,143 of 15,942 tables refused in one frame).
-        crate::list::tables_done(&lists[..first]);
+        // P2-2: do not release dynamic descriptor tables here; a closed
+        // command list can legally be submitted again without `Reset()`, so
+        // dynamic slots remain owned until `List::reset()` / `List::drop()`.
     }
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
@@ -657,7 +654,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&host_lists);
-        crate::list::tables_done(lists);
+        // P2-2: keep closed lists' dynamic descriptor tables alive until
+        // `List::reset()` / `List::drop()` so repeated submissions remain valid.
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
         release_held(false);

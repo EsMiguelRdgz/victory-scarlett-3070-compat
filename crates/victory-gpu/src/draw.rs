@@ -1193,6 +1193,11 @@ impl State {
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_track_dynamic(&mut self, heap: usize, first: u32, n: u32) {
+        self.dynamic.push((heap, first, n));
+    }
 }
 
 /// An experiment on the title's scissor rectangles (`VICTORY_SCISSOR_TEST=full`):
