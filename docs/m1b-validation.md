@@ -27,7 +27,7 @@ AtlasOS installation markers were present in the registry and Windows directory.
 
 Entered includes tests that reported an unavailable capability. Executed counts passed and failed cases. Each report reconciled all 17 top-level harness summaries. The default replay binaries had zero registered tests under their feature gates. The diagnostics replay dispatched on WARP, compared the recorded and replayed outputs, and observed the mesh draw. The separately compiled large replay was ignored. Lock regression tests used a separate process and a temporary global object name without constructing a GPU device.
 
-Default report directory under target/m1b-reports is 903d0f6f-7c8d-410f-b6e0-56c4682115f3. The full diagnostics report is 70ffd564-5486-4035-a8a4-86500f86df27. Each contains cargo.log and report.json. Both returned exit 1 for repository_passes_policy. The two indirect budget tests, HLE unmap test, unmap notification test, and callhook tests corrected in 7aa4c4c passed.
+Default report directory under target/m1b-reports is 903d0f6f-7c8d-410f-b6e0-56c4682115f3. The full diagnostics report is fa33e130-e6ee-4b7b-84a8-1baf07ca5cf1. Each contains cargo.log and report.json. Both returned exit 1 for repository_passes_policy. The two indirect budget tests, HLE unmap test, unmap notification test, and callhook tests corrected in 7aa4c4c passed.
 
 ## Adapter and capability audit
 
@@ -36,6 +36,41 @@ Default report directory under target/m1b-reports is 903d0f6f-7c8d-410f-b6e0-56c
 - The replay integration previously created a default device and its player could fall back to a default adapter. Its synthetic capture and replay now explicitly request software. The ignored large replay takes a physical lease for its recording and playback. Normal CLI replay retains its recorded-adapter selection. The loader probe builds a repository-owned fixture. Census uses temporary paths and its child CLI does not construct a graphics device.
 - The workload lease is a Windows global named kernel object shared by cooperating test binaries. It requires VICTORY_TEST_HARDWARE_GPU=1, --exact and --test-threads=1. A competing handle causes a refusal. The handle lives through the device workload. The synthetic runner clears Victory and Rust test environment overrides and exercises WARP only.
 - A broad search for host/harness presence checks found 88 source sites, including production code and repeated helpers. It cannot establish an 88-test count. The completed suites observed 30 marked unavailable tests each, including four GPU tests and 26 shader tests. Missing compilers, fixed-wave or vendor requirements, and unauthorized hardware account for those results. This is a measured lower bound on capability gaps. Legacy branches that return without markers remain a limit of the text-based reporter.
+
+## Observed unavailable tests
+
+Both configurations recorded these same 30 tests as unavailable. Detailed reasons are in report.json. The ignored indirect benchmark can log child exit codes without asserting child success, so its parent result is not an assertion of successful execution.
+
+- `indirect::tests::card_runs_wide_indirect_dispatches`
+- `pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws`
+- `pool::pages::migrate::tests::a_moved_copy_keeps_its_texels`
+- `pool::pages::tests::a_copy_on_pages_is_mapped_and_gives_its_pages_back`
+- `emit::diff_tests::float_semantics_are_the_consoles`
+- `emit::diff_tests::translated_compute_matches_pc`
+- `emit::diff_tests::translated_mesh_shaders_draw_as_pc_ones`
+- `emit::diff_tests::translated_shaders_draw_as_pc_ones`
+- `emit::permlane_tests::permlane_rows_and_inactive_sources`
+- `emit::valu_tests::ds_min_max_f32_order_floats_and_return_the_old_value`
+- `emit::valu_tests::lds_subtractions_get_a_pipeline_and_stay_atomic`
+- `emit::valu_tests::rdna_forms_give_what_the_spelled_out_ones_give`
+- `emit::valu_tests::v_permlane16_and_x16_read_the_lanes_their_selectors_pick`
+- `emit::wave64_tests::a_16_bit_sum_rounds_to_nearest_when_asked_to`
+- `emit::wave64_tests::a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is`
+- `emit::wave64_tests::a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit`
+- `emit::wave64_tests::a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit`
+- `emit::wave64_tests::a_sum_of_halves_where_not_every_lane_runs_on_a_wave_of_64`
+- `emit::wave64_tests::a_wave_or_inside_a_lane_branch_needs_the_branch_wave_wide`
+- `emit::wave64_tests::a_wave_sum_of_doubles_is_the_consoles`
+- `emit::wave64_tests::a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate_one`
+- `emit::wave64_tests::paired_lanes_loop_apart_and_meet_the_other_wave_at_the_barrier`
+- `emit::wave64_tests::paired_lanes_or_a_wave_inside_a_lane_branch`
+- `emit::wave64_tests::paired_lanes_permute_shift_and_write_lanes_of_both_halves`
+- `emit::wave64_tests::paired_lanes_share_lds_and_lanes_across_halves_without_barriers`
+- `emit::wave64_tests::paired_lanes_sum_halves_as_the_consoles_tree`
+- `emit::wave64_tests::partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves`
+- `emit::wave64_tests::scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide`
+- `emit::wave64_tests::some_lane_of_a_mask_is_a_number_the_whole_wave_agrees_on`
+- `emit::wave64_tests::two_reductions_that_share_their_end_translate_as_two_sections`
 
 ## Numerical evidence and checks
 
