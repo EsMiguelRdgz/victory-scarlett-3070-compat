@@ -1,6 +1,6 @@
 # M2H hardware-validation preparation
 
-**Ready for owner review.** The worker completed seven synthetic case groups on WARP. Physical validation requires separate approval for the worker digest, physical adapter and session. Base revision `71672c3fab117009e19e1a82b6d8459dee035fe4` includes PR #4. The new device selection, measurements and dispatch path compile only into shader tests.
+**Historical M2H run at 8e07b11.** The corrected worker, current commands, approval gates and results are in [the remediation report](m2h-remediation.md). The worker completed seven synthetic case groups on WARP. Physical validation requires separate approval for the worker digest, physical adapter and session. Base revision `71672c3fab117009e19e1a82b6d8459dee035fe4` includes PR #4. The new device selection, measurements and dispatch path compile only into shader tests.
 
 ## Reproduce the WARP run
 
@@ -23,7 +23,7 @@ Each group runs once, then repeats five times on the same device and queue. Ever
 | Signed and unsigned min/max and SCC | Nine combinations cover strict comparisons, a tie and negative operands. Check both the selected value and SCC. |
 | FP16 to signed integer | Nine input encodings cover both NaN signs, both infinities, negative zero, fractions and maximum finite magnitudes. NaNs yield zero, infinities saturate, and fractions truncate toward zero. |
 | FP16 rounding | Inspect emitted IR with nearest rounding disabled and enabled. Execute the enabled variant. Check packed result `0x42024202` and mixed low half `0x4202`. |
-| Samplers and resources | Point and linear sampling give packed halves `0x44004200` and `0x42004000`. At 64×64, 512×512 and 1920×1080 compare every copied texel byte with the generated pattern. Exercise an sRGB-to-sRGB copy and UNORM-to-sRGB copies within compatible BGRX/BGRA families. Compare sampled red and green to the CPU sRGB curve within 0.001. Selecting the missing X8 alpha into red and explicitly forcing one on the stored-alpha stand-in must both give half `0x3c00` exactly. |
+| Samplers and resources | Point and linear sampling give packed halves `0x44004200` and `0x42004000`. At 64Ã—64, 512Ã—512 and 1920Ã—1080 compare every copied texel byte with the generated pattern. Exercise an sRGB-to-sRGB copy and UNORM-to-sRGB copies within compatible BGRX/BGRA families. Compare sampled red and green to the CPU sRGB curve within 0.001. Selecting the missing X8 alpha into red and explicitly forcing one on the stored-alpha stand-in must both give half `0x3c00` exactly. |
 | 3D texture offsets | Signed Z and mixed XYZ offsets sample the generated volume at values 37, 5 and 50. |
 | Explicit array LOD | Compare all four gathered components at the selected mip and slice to `[32, 33, 31, 30]`. |
 
@@ -40,26 +40,16 @@ The worker shares the seven numerical M2A fixture bodies and their DXIL checks. 
 
 ## Timing evidence and limitations
 
-The worker records first and repeat translation time from IR construction through shader emission, excluding DXIL validation. It separately times compute PSO creation after root-signature creation, CPU submission through queue signal, CPU fence wait, and dispatch execution using two queue timestamps and the queue frequency. Five repeat samples yield median and nearest-rank p95 for each submission index within a group. The first pass measures the first translation of that fixture in the worker. OS and driver caches retain their existing state. GPU timestamps bracket the compute dispatch only. The large texture tiers validate copies and sampling and do not establish full-frame throughput.
+The worker records first and repeat translation time from IR construction through shader emission, excluding DXIL validation. It separately times compute PSO creation after root-signature creation, CPU submission through queue signal, CPU fence wait, and dispatch execution using two queue timestamps and the queue frequency. Five repeat samples yield median and maximum for each submission index within a group. The original plan contemplated up to ten warm-ups, five rounds of up to fifty submissions, and a paired p95 regression threshold. This short correctness run has no separate warm-up, takes five repeats per index, and applies no paired performance regression criterion. The first pass measures the first translation of that fixture in the worker. OS and driver caches retain their existing state. GPU timestamps bracket the compute dispatch only. The large texture tiers validate copies and sampling and do not establish full-frame throughput.
 
-WARP evidence directory `target/m2h/ac7356ca-d088-4f9e-901c-05a087122146`. Worker SHA-256 `dcb07cb7775de9da53cdcb8e3e7cd439f47c4ad427dae604077cc96d1400685f`. The exact worker passed in 4.96 seconds with 150 completed submissions, 54 complete texture readbacks, 48 translation measurements and 42 PSO measurements. Maximum planned allocation was 37,683,200 bytes. The Microsoft Basic Render Driver reported vendor/device `1414:008c`, verified LUID `000000000000c079`, SM 6.6, a 4–4 wave range, mesh tier 10 and fully typed casting support. The worker also logged per-format sampling and typed UAV flags. For the array LOD case, repeat dispatch median/p95 were 853.0/939.6 µs and CPU submission median/p95 were 255.6/272.9 µs. These are software-renderer measurements.
+WARP evidence directory `target/m2h/ac7356ca-d088-4f9e-901c-05a087122146`. Worker SHA-256 `dcb07cb7775de9da53cdcb8e3e7cd439f47c4ad427dae604077cc96d1400685f`. The exact worker passed in 4.96 seconds with 150 completed submissions, 54 complete texture readbacks, 48 translation measurements and 42 PSO measurements. Maximum planned allocation was 37,683,200 bytes. The Microsoft Basic Render Driver reported vendor/device `1414:008c`, verified LUID `000000000000c079`, SM 6.6, a 4â€“4 wave range, mesh tier 10 and fully typed casting support. The worker also logged per-format sampling and typed UAV flags. For the array LOD case, repeat dispatch median/maximum were 853.0/939.6 Âµs and CPU submission median/maximum were 255.6/272.9 Âµs. These are software-renderer measurements.
 
 The default workspace run completed all 17 harnesses with **1,032 passed, 0 failed, 50 ignored and 30 unavailable**. Local report ID `75ac12e7-4895-4a9f-9004-9a20cef7a981`. Comparing test names and statuses to the M2V-B default run found three new safety-test passes and two new ignored session entry points. Every prior outcome was retained. Both instances of the shared lease test verified cross-process exclusion and reacquisition after release.
 
 The three new tests exercised denial before adapter access, identity and memory threshold boundaries, the completed-fence removal sentinel and timeout decisions, and the actual watchdog exit path in isolated CPU-only children with injected fence, case and session start times. These tests simulated limit breaches without exhausting memory or hanging a driver. The dedicated WARP run separately exercised successful event-backed fence completion on all 150 submissions.
 
-## Future physical session
+## Physical session status
 
-The following command is reserved for a separately authorized session. Supply the approved 16-digit hexadecimal adapter LUID, four-digit PCI device ID and 64-digit worker SHA-256 in the three PowerShell variables. The WARP LUID above identifies a software device. The runner checks the supplied worker hash before it starts the child. Confirm other physical workloads are idle and retain the existing OS, driver and launcher settings.
-
-```powershell
-$env:VICTORY_TEST_HARDWARE_GPU = '1'
-try {
-    pwsh -NoProfile -File tools/test-m2h.ps1 -Physical -AdapterLuid $ApprovedLuid -DeviceId $ApprovedDeviceId -WorkerSha256 $ApprovedWorkerSha256
-    if ($LASTEXITCODE) { throw 'Physical session stopped. Review the worker evidence.' }
-} finally {
-    Remove-Item Env:VICTORY_TEST_HARDWARE_GPU -ErrorAction SilentlyContinue
-}
-```
+The original physical command is superseded. Use the approval requirements and command in the remediation report for any future session.
 
 The previous 11,443,200-byte release executable retains SHA-256 `f9f356ef3f35d66b5628dba10b84f4dee73c4a34794b517e53b8f632da7c181d`. This assignment used isolated build directories and generated inputs. Physical performance, driver behavior under device removal and behavior under genuine system memory exhaustion remain unmeasured.
