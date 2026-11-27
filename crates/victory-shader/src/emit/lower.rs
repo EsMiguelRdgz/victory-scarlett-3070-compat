@@ -12057,6 +12057,10 @@ impl<'a> Lower<'a> {
                 &args,
             )
         };
+        // `call_sample` may have split the block for a phi of static samplers
+        // (`sampler_choice`), moving `self.cur` to the merge block where
+        // `gathered`'s phis are defined.
+        let c = self.cur;
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };

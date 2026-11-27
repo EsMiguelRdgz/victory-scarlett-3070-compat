@@ -96,6 +96,8 @@ pub mod host;
 mod idiom;
 mod link;
 mod lower;
+#[cfg(all(test, windows))]
+mod m2a_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
