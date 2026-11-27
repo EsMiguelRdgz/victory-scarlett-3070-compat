@@ -70,7 +70,7 @@ fn warp_missing_channels_read_as_zero_and_alpha_as_one() {
     for (format, texel, stored) in cases {
         if !warp.supports(format, D3D12_FORMAT_SUPPORT1_SHADER_LOAD) {
             eprintln!(
-                "missing channels: format {} not loadable on WARP; skipped",
+                "VICTORY_UNAVAILABLE: missing channels: format {} not loadable on WARP; skipped",
                 format.0
             );
             continue;
@@ -228,18 +228,21 @@ void main(uint3 id : SV_DispatchThreadID) {{ float v = V[id.x]; o[id.xy] = v; }}
     for (format, uav_type, decode) in formats {
         if !warp.supports(format, D3D12_FORMAT_SUPPORT1_RENDER_TARGET) {
             eprintln!(
-                "float writes: format {} is no render target on WARP; skipped",
+                "VICTORY_UNAVAILABLE: float writes: format {} is no render target on WARP; skipped",
                 format.0
             );
             continue;
         }
-        let flags =
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let typed_store = warp.supports_typed_store(format);
+        let mut flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if typed_store {
+            flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        }
         let tex = warp.texture(&tex_desc(format, n.into(), 1, flags), RT, None);
         warp.draw(&ps, &tex, format, opaque());
         let rt = decode(&warp.read(&tex, 0, RT));
-        warp.barrier(&tex, RT, UA);
-        let uav = if warp.supports(format, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) {
+        let uav = if typed_store {
+            warp.barrier(&tex, RT, UA);
             warp.compute(
                 &uav_cs(uav_type),
                 &[Bound::Unordered(&tex, uav_2d(format))],
@@ -247,6 +250,10 @@ void main(uint3 id : SV_DispatchThreadID) {{ float v = V[id.x]; o[id.xy] = v; }}
             );
             Some(decode(&warp.read(&tex, 0, UA)))
         } else {
+            eprintln!(
+                "VICTORY_UNAVAILABLE: format {} lacks WARP typed UAV stores",
+                format.0
+            );
             None
         };
         for (x, &v) in values.iter().enumerate() {
@@ -390,22 +397,9 @@ fn warp_a_typed_texture_takes_views_of_other_formats_of_its_family() {
     let Some(mut warp) = Warp::new() else {
         return;
     };
-    let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-    // SAFETY: a plain query into our own structure.
-    unsafe {
-        warp.device
-            .CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS3,
-                (&raw mut o3).cast(),
-                size_of_val(&o3) as u32,
-            )
-            .unwrap();
+    if !warp.require_typed_casting() {
+        return;
     }
-    eprintln!(
-        "casting: CastingFullyTypedFormatSupported = {}",
-        o3.CastingFullyTypedFormatSupported.as_bool()
-    );
-    assert!(o3.CastingFullyTypedFormatSupported.as_bool());
     let (w, h) = (64u32, 4u32);
     let tex = warp.texture(
         &tex_desc(
@@ -562,7 +556,7 @@ fn warp_sixteen_bit_colour_against_its_rgba8_stand_in() {
     ] {
         if !warp.supports(format, D3D12_FORMAT_SUPPORT1_RENDER_TARGET) {
             eprintln!(
-                "16-bit colour: format {} is no render target on WARP; skipped",
+                "VICTORY_UNAVAILABLE: 16-bit colour: format {} is no render target on WARP; skipped",
                 format.0
             );
             continue;
@@ -887,10 +881,11 @@ fn measure_stand_in_allocations_and_conversion_costs() {
         (DXGI_FORMAT_R9G9B9E5_SHAREDEXP, "float3"),
         (DXGI_FORMAT_R16G16B16A16_FLOAT, "float4"),
     ] {
-        if !warp.supports(
-            dst_format,
-            D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
-        ) {
+        if !warp.supports_typed_store(dst_format) {
+            eprintln!(
+                "VICTORY_UNAVAILABLE: format {} lacks WARP typed UAV stores",
+                dst_format.0
+            );
             continue;
         }
         let dst = warp.texture(

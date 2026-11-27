@@ -6367,6 +6367,9 @@ mod format_view_tests {
         let Some(mut warp) = Warp::new() else {
             return;
         };
+        if !warp.require_typed_casting() {
+            return;
+        }
         let cases: [(DXGI_FORMAT, DXGI_FORMAT, DXGI_FORMAT); 6] = [
             (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
             (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
