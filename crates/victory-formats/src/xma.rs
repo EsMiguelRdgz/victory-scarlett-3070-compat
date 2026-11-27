@@ -1371,6 +1371,48 @@ mod tests {
     /// Release benchmark of one inverse transform per subframe size, tabled
     /// against untabled:
     /// `cargo test --release -p victory-formats imdct_throughput -- --ignored --nocapture`.
+    /// (M1) How long a frame takes to decode, against the 10.7 ms of audio it
+    /// holds at 48 kHz, on clean synthetic streams (noise payloads, valid
+    /// framing). The runtime decodes a voice's ring full under that voice's
+    /// lock, which the title's mixer thread waits on to move its read block:
+    /// the worst such hold is a 31-block ring of 256-byte blocks refilled
+    /// from empty, 3,968 samples or 7.75 frames of mono.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn frame_decode_cost() {
+        let mut noise = Noise(0x243f_6a88_85a3_08d3);
+        let (data, written) = noise_stream(&mut noise, 64, 1);
+        for channels in [1usize, 2] {
+            let mut best = f64::MAX;
+            let mut worst = 0f64;
+            let mut frames = 0;
+            for _ in 0..5 {
+                let mut decoder = Decoder::new(channels, 48_000);
+                let mut pcm = Vec::with_capacity(FRAME_SAMPLES * channels);
+                let mut at = packet(&data, 0).map(|p| HEADER_BITS + p.first_frame_bit as usize);
+                let started = std::time::Instant::now();
+                frames = 0;
+                while let Some(frame) = at.and_then(|bit| read_frame(&data, bit)) {
+                    let one = std::time::Instant::now();
+                    pcm.clear();
+                    let _ = decoder.decode(&frame.data, frame.bits, &mut pcm);
+                    worst = worst.max(one.elapsed().as_secs_f64() * 1e6);
+                    std::hint::black_box(&pcm);
+                    frames += 1;
+                    at = frame.next;
+                }
+                best = best.min(started.elapsed().as_secs_f64() * 1e6 / frames.max(1) as f64);
+            }
+            let audio_us = FRAME_SAMPLES as f64 / 48_000.0 * 1e6;
+            let ring_frames = 31.0 * 128.0 / channels as f64 / FRAME_SAMPLES as f64;
+            println!(
+                "{channels} ch: {frames} of {written} frames, {best:.1} us a frame (worst {worst:.1}), {:.0}x real time; full 31-block ring refill ~{:.0} us",
+                audio_us / best,
+                best * ring_frames.ceil()
+            );
+        }
+    }
+
     #[test]
     #[ignore = "benchmark"]
     fn imdct_throughput() {
