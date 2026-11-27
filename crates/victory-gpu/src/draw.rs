@@ -601,16 +601,16 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// The dynamic slots the list holds: title heap, first, count; given
-    /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
-    /// Root SRVs bound as one-view tables in this list: (title heap, title
+    /// The dynamic slots the list holds: monotonic title heap ID (P2-5), first,
+    /// count; given back when the list has run, is reset or released.
+    dynamic: Vec<(u64, u32, u32)>,
+    /// Root SRVs bound as one-view tables in this list: (title heap ID, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(u64, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(u64, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -1196,8 +1196,8 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_track_dynamic(&mut self, heap: usize, first: u32, n: u32) {
-        self.dynamic.push((heap, first, n));
+    pub(crate) fn test_track_dynamic(&mut self, heap_id: u64, first: u32, n: u32) {
+        self.dynamic.push((heap_id, first, n));
     }
 }
 
@@ -3192,7 +3192,7 @@ impl State {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        let key = (heap.id(), address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -3271,7 +3271,7 @@ impl State {
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
         let key = (
-            std::ptr::from_ref(heap) as usize,
+            heap.id(),
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
         let (index, shadow) = match self.root_srv_slots.get(&key) {
@@ -5408,8 +5408,7 @@ impl State {
                     ready: Vec::new(),
                 },
             );
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            self.dynamic.push((heap.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5549,7 +5548,7 @@ impl State {
                             host.make_null(index);
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
+                        let slot = (heap.id(), index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
                     }

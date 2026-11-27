@@ -2682,6 +2682,7 @@ pub(crate) mod tests {
         // Create a shader-visible view heap and reserve a dynamic slot range
         // owned by `list`'s draw state.
         let heap = crate::descriptor::test_shader_visible_heap(false, 16);
+        let heap_id = crate::descriptor::heap(heap).id();
         let host_heap = crate::descriptor::heap(heap).host().expect("host view heap");
         let free_initial = host_heap.dynamic_free();
         let first = host_heap.dynamic(4).expect("dynamic slot reservation");
@@ -2689,7 +2690,7 @@ pub(crate) mod tests {
         {
             // SAFETY: `list` is one of our `List` instances.
             let state = unsafe { &(*list.cast::<List>()).state };
-            state.lock().unwrap().test_track_dynamic(heap as usize, first, 4);
+            state.lock().unwrap().test_track_dynamic(heap_id, first, 4);
         }
         assert_eq!(close(list), S_OK);
 

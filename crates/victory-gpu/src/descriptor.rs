@@ -52,6 +52,9 @@ pub(crate) struct Heap {
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
     memory: Option<Memory>,
+    /// Monotonic heap generation ID (P2-5) preventing raw-pointer ABA when
+    /// releasing dynamic slots or updating deferred constant slots.
+    id: u64,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
@@ -65,12 +68,19 @@ pub(crate) struct Heap {
     written: Option<crate::watch::Tracked>,
 }
 
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }
 }
 
 impl Heap {
+    /// Monotonic unique ID of this heap instance (never reused across `Heap::drop`).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -130,12 +140,12 @@ const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
-/// start, end, heap.
+/// start, end, heap pointer, monotonic heap ID.
 #[cfg(windows)]
 ///
 /// Held shared while a heap found here is used (by every thread that writes
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize, u64)>> = std::sync::RwLock::new(Vec::new());
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
@@ -143,9 +153,9 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 #[cfg(windows)]
 fn mirror(handle: u64) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(&(_, _, at)) = heaps
+    let Some(&(_, _, at, _)) = heaps
         .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
+        .find(|&&(start, end, _, _)| (start..end).contains(&handle))
     else {
         return;
     };
@@ -323,7 +333,7 @@ pub(crate) fn flush_deferred_heaps() {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(start, _, at) in heaps.iter() {
+    for &(start, _, at, _) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
         let (Some(host), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
@@ -367,7 +377,7 @@ pub(crate) fn sync_heaps() {
     let frame = crate::frame::current();
     let in_flight = crate::host::has_in_flight_work();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(start, end, at) in heaps.iter() {
+    for &(start, end, at, _) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
         let (Some(host), Some(written), Some(step)) =
@@ -666,7 +676,7 @@ pub(crate) fn lent_heap() -> Option<usize> {
     heaps
         .iter()
         // SAFETY: registered heaps are live (removed when dropped).
-        .map(|&(_, _, h)| (h, unsafe { &*(h as *const Heap) }))
+        .map(|&(_, _, h, _)| (h, unsafe { &*(h as *const Heap) }))
         .filter(|(_, heap)| !heap.samplers() && heap.host.get().is_some())
         .max_by_key(|(_, heap)| heap.desc.count)
         .map(|(h, _)| h)
@@ -678,17 +688,17 @@ pub(crate) fn lent_heap() -> Option<usize> {
 pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     // SAFETY: registered heaps are live (removed when dropped).
-    heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
+    heaps.iter().any(|&(_, _, h, _)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
+/// Gives back dynamic slots of the host heap behind the title heap with
+/// monotonic `heap_id`, if that exact heap instance still exists (P2-5).
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap_id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if let Some(&(_, _, h, _)) = heaps.iter().find(|&&(_, _, _, id)| id == heap_id)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(h as *const Heap) }.host.get()
     {
         host.release(first, n);
     }
@@ -702,28 +712,28 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     let host = heaps
         .iter()
         // SAFETY: registered heaps are live (removed when dropped).
-        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+        .map(|&(_, _, at, _)| unsafe { &*(at as *const Heap) })
         .filter(|heap| !heap.samplers())
         .filter_map(|heap| heap.host.get())
         .max_by_key(|host| host.count())?;
     Some(f(host))
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// Makes dynamic slot `index` of the host heap behind the title heap with
+/// monotonic `heap_id`, if that exact heap instance still exists (P2-5), the
+/// constant buffer view of `size` bytes of `buffer` at `gpu`.
 #[cfg(windows)]
 pub(crate) fn constant_slot(
-    heap: usize,
+    heap_id: u64,
     index: u32,
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     gpu: u64,
     size: u32,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if let Some(&(_, _, h, _)) = heaps.iter().find(|&&(_, _, _, id)| id == heap_id)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(h as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
     }
@@ -733,9 +743,9 @@ pub(crate) fn constant_slot(
 impl Drop for Heap {
     fn drop(&mut self) {
         bump_descriptor_generation();
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
+        let id = self.id;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
+        heaps.retain(|&(_, _, _, h_id)| h_id != id);
     }
 }
 
@@ -1289,7 +1299,7 @@ pub(crate) fn make_waiting() {
             // there.)
             // (The heap stays while the lock is held: `mirror`.)
             let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+            let Some(&(_, _, at, _)) = heaps.iter().find(|&&(start, end, _, _)| (start..end).contains(&handle)) else {
                 continue;
             };
             // SAFETY: a registered heap, live while the lock is held.
@@ -1625,11 +1635,13 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let id = NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
         start,
         memory,
+        id,
         #[cfg(windows)]
         host: std::sync::OnceLock::new(),
         #[cfg(windows)]
@@ -1643,7 +1655,7 @@ pub(crate) extern "system" fn create_heap(
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.push((start, start + size, at));
+        heaps.push((start, start + size, at, id));
     }
     #[cfg(not(windows))]
     let _ = visible;
@@ -2219,5 +2231,48 @@ mod tests {
         // Clean up the synthetic ABA entry.
         forget(tex_addr);
         assert!(rtv_record(h_rtv_new).is_none());
+    }
+
+    /// P2-5: Dynamic descriptor release and deferred constant-slot updates must
+    /// be keyed by monotonic heap IDs rather than raw `Heap` pointers so that
+    /// dropping and recreating a heap cannot release or overwrite another heap's
+    /// live dynamic slots (ABA).
+    #[cfg(windows)]
+    #[test]
+    fn stale_heap_id_cannot_release_recreated_heap_dynamic_slots() {
+        let Some(_) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+
+        let heap_a = test_shader_visible_heap(false, 16);
+        let id_a = heap(heap_a).id();
+        let host_a = heap(heap_a).host().expect("host heap A");
+        let slot_a = host_a.dynamic(4).expect("dynamic slot on heap A");
+        assert_eq!(release(heap_a), 0);
+
+        // Recreate a new heap (which may even reuse the freed address of heap A).
+        let heap_b = test_shader_visible_heap(false, 16);
+        let id_b = heap(heap_b).id();
+        assert_ne!(id_a, id_b, "recreated heap must have a distinct monotonic ID");
+        let host_b = heap(heap_b).host().expect("host heap B");
+        let free_b_initial = host_b.dynamic_free();
+        let slot_b = host_b.dynamic(4).expect("dynamic slot on heap B");
+        assert_eq!(slot_b, slot_a, "fresh heap allocates the same starting dynamic index");
+        assert_eq!(host_b.dynamic_free(), free_b_initial - 4);
+
+        // Releasing using heap A's stale ID must NOT touch heap B's live dynamic slots.
+        release_dynamic(id_a, slot_a, 4);
+        assert_eq!(
+            host_b.dynamic_free(),
+            free_b_initial - 4,
+            "stale heap ID must not free dynamic slots in a recreated heap"
+        );
+
+        // Releasing using heap B's live ID succeeds cleanly.
+        release_dynamic(id_b, slot_b, 4);
+        assert_eq!(host_b.dynamic_free(), free_b_initial);
+        assert_eq!(release(heap_b), 0);
     }
 }
