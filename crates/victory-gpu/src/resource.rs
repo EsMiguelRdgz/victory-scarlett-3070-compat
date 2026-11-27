@@ -644,6 +644,49 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// How a format's channels hold numbers, for the casts D3D12 allows
+/// between fully typed formats of one family (relaxed format casting,
+/// `CastingFullyTypedFormatSupported`, RS2+): any two formats of a family
+/// but float with non-float and SNORM with UNORM. `None` for typeless,
+/// depth and formats outside the families of [`family`] (they are not cast).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Numbers {
+    Float,
+    Unorm,
+    Snorm,
+    Uint,
+    Sint,
+}
+
+pub(crate) fn numbers(format: u32) -> Option<Numbers> {
+    use Numbers::*;
+    Some(match format {
+        2 | 6 | 10 | 16 | 34 | 41 | 54 => Float,
+        11 | 24 | 28 | 29 | 35 | 49 | 56 | 61 | 71 | 72 | 74 | 75 | 77 | 78 | 80 | 83 | 87 | 88 | 91 | 93 | 98
+        | 99 => Unorm,
+        13 | 31 | 37 | 51 | 58 | 63 | 81 | 84 => Snorm,
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => Uint,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => Sint,
+        _ => return None,
+    })
+}
+
+/// Whether a view in `view` of a fully typed resource in `own` is a cast
+/// D3D12 allows (see [`Numbers`]): same family, both typed colour formats,
+/// not float with non-float, not SNORM with UNORM.
+pub(crate) fn cast_allowed(view: u32, own: u32) -> bool {
+    use Numbers::*;
+    if view == own {
+        return true;
+    }
+    let (Some(a), Some(b)) = (numbers(view), numbers(own)) else {
+        return false;
+    };
+    family(view) == family(own)
+        && (a == Float) == (b == Float)
+        && !matches!((a, b), (Unorm, Snorm) | (Snorm, Unorm))
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -4292,6 +4335,20 @@ mod tests {
         assert!(top.iter().all(|&v| (v - RGB9E5_MAX).abs() <= RGB9E5_MAX * 2f32.powi(-10)), "{top:?}");
         // And one texel the size of R9G9B9E5's or more: 8 bytes for RGBA16F.
         assert!(element(to).is_some_and(|e| e.0 >= 4), "{:?}", element(to));
+    }
+
+    #[test]
+    fn casts_follow_d3d12_relaxed_casting() {
+        // Allowed: within a family, sRGB with UNORM, UNORM with UINT/SINT,
+        // SNORM with UINT/SINT, a format with itself.
+        for (a, b) in [(28, 29), (87, 91), (88, 93), (71, 72), (98, 99), (28, 30), (28, 32), (31, 30), (41, 41), (24, 25)] {
+            assert!(cast_allowed(a, b) && cast_allowed(b, a), "{a} with {b}");
+        }
+        // Refused: float with non-float, SNORM with UNORM, across families,
+        // typeless and depth.
+        for (a, b) in [(41, 42), (10, 11), (54, 56), (28, 31), (13, 11), (28, 87), (28, 27), (40, 41), (45, 46)] {
+            assert!(!cast_allowed(a, b), "{a} with {b}");
+        }
     }
 
     #[test]

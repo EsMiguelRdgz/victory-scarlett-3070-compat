@@ -4137,10 +4137,11 @@ fn buffer_uav(
 /// `texture` in `format` (none: the texture's own). The console allows any
 /// view; the host refuses (and removes the device for) views without the
 /// resource's permission, of typed depth, and in another format than a
-/// typed resource's. A view of a typed texture in another format of its
-/// family takes the texture's format.
-/// shortcut: such a view (sRGB of UNORM, say) reads without its
-/// conversion; cast with castable formats if colors come out wrong.
+/// typed resource's. A view in another format of a typed texture's family
+/// keeps it where D3D12 allows the cast (an sRGB view of UNORM decodes
+/// sRGB); casts it refuses (float with non-float, SNORM with UNORM) take
+/// the texture's format. shortcut: such a view reads the texture's
+/// numbers, not its bits reinterpreted.
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -4189,12 +4190,39 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         once!(view, own, "view format of another family");
         return false;
     }
+    // A typed texture: views in another format of its family keep their
+    // format where D3D12 allows the cast (relaxed format casting,
+    // `crate::resource::cast_allowed`); others take the texture's.
     if let Some(format) = format
         && !typeless
+        && !(crate::resource::cast_allowed(view, own) && casts_typed(texture))
     {
         *format = d.Format;
     }
     true
+}
+
+/// Whether the host views fully typed resources in other formats of their
+/// family (`D3D12_FEATURE_DATA_D3D12_OPTIONS3::CastingFullyTypedFormatSupported`,
+/// which the runtime sets for every driver since RS2). Asked once.
+fn casts_typed(texture: &ID3D12Resource) -> bool {
+    static CASTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CASTS.get_or_init(|| {
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a live resource's device; a plain query into our own
+        // structure.
+        let asked = unsafe {
+            texture.GetDevice(&mut device).is_ok()
+                && device.is_some_and(|d| {
+                    d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+                        .is_ok()
+                })
+        };
+        let casts = asked && o3.CastingFullyTypedFormatSupported.as_bool();
+        tracing::info!(casts, "host views typed textures in other formats of their family");
+        casts
+    })
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -6227,5 +6255,66 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+}
+
+/// M2b: format views of title textures on their host copies (WARP).
+#[cfg(test)]
+mod format_view_tests {
+    use super::*;
+    use crate::fixture::{IDENTITY, Warp, srv_2d, tex_desc};
+
+    const SR: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    fn srgb_to_linear(c: f32) -> f32 {
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+
+    /// A view in another format of a typed texture's family keeps its
+    /// format where D3D12 allows the cast: an sRGB view of a UNORM texture
+    /// decodes sRGB, a UNORM view of an sRGB texture does not, an integer
+    /// view of a UNORM texture reads integers. Casts D3D12 refuses (float
+    /// with non-float, SNORM with UNORM) take the texture's format, as
+    /// before.
+    #[test]
+    fn warp_a_view_of_a_typed_texture_keeps_an_allowed_cast() {
+        let Some(mut warp) = Warp::new() else {
+            return;
+        };
+        let cases: [(DXGI_FORMAT, DXGI_FORMAT, DXGI_FORMAT); 6] = [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UINT),
+            (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_FLOAT),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
+        ];
+        let mut wrong = Vec::new();
+        for (own, view, want) in cases {
+            let tex = warp.texture(&tex_desc(own, 64, 4, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None);
+            let mut format = view;
+            assert!(fits(&tex, Some(&mut format), false), "texture {} view {}", own.0, view.0);
+            eprintln!("cast view: texture {:2} view {:2} -> host view {:2} (wanted {:2})", own.0, view.0, format.0, want.0);
+            if format != want {
+                wrong.push((own.0, view.0, format.0));
+            }
+        }
+        assert!(wrong.is_empty(), "views that lost their format (texture, view, host view): {wrong:?}");
+        // What the kept sRGB view reads: the generated ramp, decoded.
+        let (w, h) = (64u32, 4u32);
+        let tex = warp.texture(&tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, w.into(), h, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None);
+        warp.barrier(&tex, D3D12_RESOURCE_STATE_COMMON, SR);
+        let texels: Vec<u8> = (0..w * h * 4).map(|i| ((i / 4) * 4 % 256) as u8).collect();
+        warp.upload(&tex, 0, &texels, SR);
+        let mut format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        assert!(fits(&tex, Some(&mut format), false));
+        let seen = warp.load_texels(&tex, srv_2d(format, IDENTITY), w, h);
+        let worst = seen
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t[0] - srgb_to_linear(f32::from(texels[i * 4]) / 255.0)).abs())
+            .fold(0f32, f32::max);
+        eprintln!("cast view: sRGB view of a UNORM ramp, worst difference from the sRGB curve {worst:e}");
+        assert!(worst < 1e-3, "the sRGB view decodes: worst {worst}");
     }
 }
