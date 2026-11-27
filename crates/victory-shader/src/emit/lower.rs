@@ -8407,7 +8407,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -8437,7 +8438,12 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(if !sampler && root == Some(RootType::ResourceHeap) {
+            self.clamp_guest_view_index(index)
+        } else {
+            index
+        })
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -8447,7 +8453,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -8477,7 +8484,30 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(if !sampler && root == Some(RootType::ResourceHeap) {
+            self.clamp_guest_view_index(index)
+        } else {
+            index
+        })
+    }
+
+    /// Redirects a guest-originated bindless view index (`RootType::ResourceHeap`)
+    /// at or past the currently bound host view heap's guest capacity
+    /// (`USER_VIEW_COUNT`) to the dedicated null slot (`view_heap_limit`),
+    /// preventing overlap with dynamically allocated host descriptor tables in
+    /// `[count..null)`. `RootType::Table` indices do not pass through here so
+    /// legitimate dynamic table allocations remain intact.
+    fn clamp_guest_view_index(&mut self, index: V) -> V {
+        let limit = super::shader::view_heap_limit();
+        if limit == 0 {
+            return index;
+        }
+        let count = self.host_word(RootType::Other(super::shader::USER_VIEW_COUNT), 0, 0);
+        let c = self.cur;
+        let in_range = self.s.m.cmp(c, pred::IULT, index, count);
+        let null = self.s.m.i32(limit);
+        self.s.m.select(c, in_range, index, null)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

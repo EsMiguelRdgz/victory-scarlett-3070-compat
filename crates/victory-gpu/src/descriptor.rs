@@ -56,7 +56,7 @@ pub(crate) struct Heap {
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
     #[cfg(windows)]
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<host::HostHeap>,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
@@ -82,25 +82,26 @@ impl Heap {
     #[cfg(windows)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return Some(h);
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = self.host.get() {
+            return Some(h);
+        }
         // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
+        // initialized. Publish only after null-init and replaying queued writes;
+        // on failure, leave `host` uninitialized and preserve `pending`.
+        let step = u64::from(increment(self.desc.kind)?);
+        let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+        for i in pending.drain(..) {
+            h.mirror(i, self.start + u64::from(i) * step, false);
+        }
+        let _ = self.host.set(h);
+        self.host.get()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -108,6 +109,11 @@ impl Heap {
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+    }
+
+    /// The descriptor count requested by the guest.
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
@@ -154,9 +160,7 @@ fn mirror(handle: u64) {
         None => pending.push(index),
         Some(host) => {
             drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
-            }
+            host.mirror(index, handle, false);
         }
     }
 }
@@ -311,7 +315,7 @@ pub(crate) fn sync_heaps() {
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(written), Some(step)) =
+        let (Some(host), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
         else {
             continue;
@@ -596,7 +600,7 @@ pub(crate) fn lent_heap() -> Option<usize> {
         .iter()
         // SAFETY: registered heaps are live (removed when dropped).
         .map(|&(_, _, h)| (h, unsafe { &*(h as *const Heap) }))
-        .filter(|(_, heap)| !heap.samplers() && matches!(heap.host.get(), Some(Some(_))))
+        .filter(|(_, heap)| !heap.samplers() && heap.host.get().is_some())
         .max_by_key(|(_, heap)| heap.desc.count)
         .map(|(h, _)| h)
 }
@@ -617,7 +621,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
     }
@@ -633,7 +637,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         // SAFETY: registered heaps are live (removed when dropped).
         .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
         .filter(|heap| !heap.samplers())
-        .filter_map(|heap| heap.host.get()?.as_ref())
+        .filter_map(|heap| heap.host.get())
         .max_by_key(|host| host.count())?;
     Some(f(host))
 }
@@ -652,7 +656,7 @@ pub(crate) fn constant_slot(
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
     }
@@ -1202,7 +1206,7 @@ pub(crate) fn make_waiting() {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
-            if same && let Some(Some(host)) = heap.host.get() {
+            if same && let Some(host) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
         }
@@ -1552,6 +1556,23 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
+pub(crate) fn test_shader_visible_heap(samplers: bool, count: u32) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let desc = HeapDesc {
+        kind: if samplers { SAMPLERS } else { VIEWS_KIND },
+        count,
+        flags: SHADER_VISIBLE,
+        nodes: 0,
+    };
+    let extended = Extended(desc, Placement { address: 0, size: 0 });
+    let mut out = std::ptr::null();
+    let hr = create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut out);
+    assert_eq!(hr, crate::object::S_OK, "create_heap failed: {hr:#x}");
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
@@ -1829,5 +1850,80 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_host_init_and_pending_mirror_have_no_lost_writes_or_deadlock() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                host::FAIL_FILL_NULL.set(false);
+            }
+        }
+        let _reset = Reset;
+        let Some(_) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let heap_ptr = test_shader_visible_heap(false, 64);
+        let h = heap(heap_ptr);
+        let start = h.start;
+
+        // Queue pending writes before host initialization.
+        for i in 0..8u64 {
+            mirror(start + i * 32);
+        }
+        assert_eq!(h.pending.lock().unwrap().len(), 8);
+
+        // Transient initialization failure must NOT drain pending or poison OnceLock.
+        host::FAIL_FILL_NULL.set(true);
+        assert!(h.host().is_none());
+        assert_eq!(
+            h.pending.lock().unwrap().len(),
+            8,
+            "failed Heap::host initialization must preserve pending descriptor writes"
+        );
+        host::FAIL_FILL_NULL.set(false);
+
+        // Race 4 initializer threads and 4 mirror threads concurrently.
+        let heap_addr = heap_ptr as usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let h = heap(heap_addr as This);
+                h.host().map(|ptr| std::ptr::from_ref(ptr) as usize)
+            }));
+            let b2 = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b2.wait();
+                for j in 0..8u64 {
+                    mirror(start + ((t as u64) * 8 + j) * 32);
+                }
+                None
+            }));
+        }
+
+        let mut host_ptrs = Vec::new();
+        for jh in handles {
+            if let Some(p) = jh.join().expect("worker thread must not panic") {
+                host_ptrs.push(p);
+            }
+        }
+        assert_eq!(host_ptrs.len(), 4, "all 4 initializer threads must observe an initialized HostHeap");
+        assert!(
+            host_ptrs.windows(2).all(|w| w[0] == w[1]),
+            "all concurrent callers must observe the exact same HostHeap instance"
+        );
+        assert!(
+            h.pending.lock().unwrap().is_empty(),
+            "all pending descriptor writes must be drained once HostHeap is published"
+        );
+
+        let release = slot::<extern "system" fn(This) -> u32>(heap_ptr, 0x10);
+        assert_eq!(release(heap_ptr), 0);
     }
 }

@@ -115,6 +115,12 @@ pub const USER_NAN_SLOT: u32 = 0x107;
 /// built (the structure builder is off). A node test then answers as for a
 /// structure with nothing in it.
 pub const USER_BVH_EMPTY: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets: the bound host
+/// view heap's guest-mirrored slot count (`HostHeap::count`). Guest-originated
+/// bindless view indices (`RootType::ResourceHeap`) at or past this count are
+/// redirected to the dedicated null slot (`view_heap_limit`) so they cannot
+/// alias dynamically allocated host descriptor tables in `[count..null)`.
+pub const USER_VIEW_COUNT: u32 = 0x109;
 /// (Fox T, `VICTORY_NAN_METER=1`) The root UAV `u<SLOT_NAN>` in
 /// [`ROOT_CBV_SPACE`]: per program ([`USER_NAN_SLOT`]) four dwords: NaNs and
 /// infinities stored through typed views (images, typed buffers), NaNs and
@@ -185,6 +191,12 @@ pub(crate) struct Geometry {
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone.
+    pub(crate) static VIEW_LIMIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
@@ -192,6 +204,10 @@ pub fn set_view_heap_limit(null_slot: u32) {
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = VIEW_LIMIT_HERE.get() {
+        return limit;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -518,7 +534,7 @@ impl Shader {
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
+        let limit = if bounded { 0 } else { view_heap_limit() };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
