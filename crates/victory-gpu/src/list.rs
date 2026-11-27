@@ -238,6 +238,13 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn synthetic(host: &crate::host::Host) -> Self {
+        let list = host.new_list().unwrap();
+        list.close();
+        Self { host: list, _state: Default::default(), _uploads: Vec::new() }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -802,7 +809,10 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+    let keep_host = |r: This| {
+        let tex = list.recorded_texture(r)?;
+        Some(tex.as_raw().cast_const().cast())
+    };
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -826,12 +836,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             first: if b.first.is_null() {
                 b.first
             } else {
-                host(b.first)?
+                keep_host(b.first)?
             },
             second: if b.second == 0 {
                 0
             } else {
-                host(b.second as This)? as u64
+                keep_host(b.second as This)? as u64
             },
             ..*b
         }),
@@ -842,9 +852,11 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
+                match crate::resource::twin(b.first) {
+                    Some(twin) => {
+                        list.keep_texture(twin.colour.clone()).as_raw().cast_const().cast()
+                    }
+                    None => keep_host(b.first)?,
                 }
             },
             ..*b
@@ -1002,8 +1014,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             return;
         };
         if let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            list.recorded_texture(dst),
+            list.recorded_texture(src),
         ) {
             if unlike(dst, src) {
                 return;
@@ -1018,18 +1030,18 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Only the two state changes and the copy are left out: what
             // is noted of the textures stays as it was. After
             // triippywhale 6e502b3b.
-            let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
+            let same = windows::core::Interface::as_raw(&to) == windows::core::Interface::as_raw(&from);
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
-            if crate::texture::title_written(from) {
-                crate::texture::upload(list, src, from);
+            if crate::texture::title_written(&from) {
+                crate::texture::upload(list, src, &from);
             }
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
-            crate::texture::card_writes(list, dst, to, None);
+            crate::texture::card_writes(list, dst, &to, None);
             crate::texture::host_written(dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1048,7 +1060,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            unsafe { list.list.CopyResource(&to, &from) };
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1103,7 +1115,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let Some(to) = list.recorded_texture(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1176,7 +1188,7 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
+            let Some(texture) = list.recorded_texture(src.resource) else {
                 return;
             };
             // The same subresource of one host texture on both sides (two
@@ -1188,8 +1200,8 @@ extern "system" fn copy_texture_region(
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
             list.twin_use(src.resource, false, false);
-            if crate::texture::title_written(texture) {
-                crate::texture::upload(list, src.resource, texture);
+            if crate::texture::title_written(&texture) {
+                crate::texture::upload(list, src.resource, &texture);
             }
             if !same {
                 ensure_state(list, src.resource, COPY_SOURCE);
@@ -1216,16 +1228,16 @@ extern "system" fn copy_texture_region(
             Ok("title") => 1,
             _ => 2,
         });
-        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
+        if over != 0 && crate::texture::title_written(&to) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
-                    crate::texture::zeros(list, host, to);
+                    crate::texture::zeros(list, host, &to);
                 }
             } else {
-                crate::texture::upload(list, dst.resource, to);
+                crate::texture::upload(list, dst.resource, &to);
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
@@ -1236,7 +1248,7 @@ extern "system" fn copy_texture_region(
         // of this list (`crate::tiles`): the title's bake copies each level
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
-        crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
+        crate::texture::card_writes(list, dst.resource, &to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1318,13 +1330,13 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let texture = list.recorded_texture(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
-    if crate::texture::title_written(texture) {
-        crate::texture::upload(list, src.resource, texture);
+    if crate::texture::title_written(&texture) {
+        crate::texture::upload(list, src.resource, &texture);
     }
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
@@ -1380,8 +1392,8 @@ extern "system" fn resolve(
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            list.recorded_texture(dst),
+            list.recorded_texture(src),
         )
     {
         use windows::Win32::Foundation::RECT;
@@ -1399,7 +1411,7 @@ extern "system" fn resolve(
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
-        crate::texture::card_writes(list, dst, to, Some(dst_sub));
+        crate::texture::card_writes(list, dst, &to, Some(dst_sub));
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -1411,7 +1423,7 @@ extern "system" fn resolve(
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
+                    .ResolveSubresource(&to, dst_sub, &from, src_sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
@@ -1421,11 +1433,11 @@ extern "system" fn resolve(
                     bottom: a.Height.min(b.Height) as i32,
                 };
                 list1.ResolveSubresourceRegion(
-                    to,
+                    &to,
                     dst_sub,
                     0,
                     0,
-                    from,
+                    &from,
                     src_sub,
                     Some(&rect),
                     format,
@@ -1462,7 +1474,7 @@ extern "system" fn clear_rtv(
             return;
         };
         let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
+            list.recorded_texture(record.resource),
             crate::host::host(),
         ) else {
             return;
@@ -1476,13 +1488,13 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(texture), record.desc().as_ref());
+        let rtv = host.rtv(Some(&texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
                 list.list.ResourceBarrier(&[crate::host::transition(
-                    texture,
+                    &texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),
                 )]);
@@ -1515,7 +1527,7 @@ extern "system" fn clear_dsv(
             return;
         };
         let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
+            list.recorded_texture(record.resource),
             crate::host::host(),
         ) else {
             return;
@@ -1532,7 +1544,7 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let dsv = host.dsv(&texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
@@ -2501,9 +2513,20 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    pub(crate) fn closed_completion_fixture(word: *mut u8) -> (This, This) {
+        let null = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        host_list(list).unwrap().defer_write(word, crate::queue::Written::Value(91), 8);
+        assert_eq!(close(list), S_OK);
+        (allocator, list)
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
@@ -2569,5 +2592,76 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// P3-1: Recording an aliasing (`kind == 1`) or UAV (`kind == 2`) barrier
+    /// on a host texture must retain the texture allocation on
+    /// `HostList` until the list is reset, even when no `kind == 0` transition
+    /// was recorded for it.
+    #[cfg(windows)]
+    #[test]
+    pub(crate) fn uav_and_aliasing_barriers_retain_host_resources_on_list() {
+        let host = crate::host::host().expect("WARP host device");
+        let tex_a = crate::resource::test_uav_texture();
+        let tex_b = crate::resource::test_uav_texture();
+
+        // Materialize host textures and record baseline allocation-owner counts.
+        let copy_a = crate::resource::host_copy(tex_a).expect("host copy A");
+        let copy_b = crate::resource::host_copy(tex_b).expect("host copy B");
+        let refs_a_before = std::sync::Arc::strong_count(&copy_a);
+        let refs_b_before = std::sync::Arc::strong_count(&copy_b);
+
+        let host_list = host.new_list().expect("host list");
+        // Record UAV barrier (kind == 2) on tex_a and aliasing barrier (kind == 1) on (tex_a, tex_b).
+        let uav = Barrier {
+            kind: 2,
+            flags: 0,
+            first: tex_a,
+            second: 0,
+            last: 0,
+        };
+        let alias = Barrier {
+            kind: 1,
+            flags: 0,
+            first: tex_a,
+            second: tex_b as u64,
+            last: 0,
+        };
+        let b_uav = host_barrier(&host_list, &uav).expect("UAV barrier must translate");
+        let b_alias = host_barrier(&host_list, &alias).expect("aliasing barrier must translate");
+
+        let refs_a_after = std::sync::Arc::strong_count(&copy_a);
+        let refs_b_after = std::sync::Arc::strong_count(&copy_b);
+        assert!(
+            refs_a_after > refs_a_before,
+            "HostList must retain tex_a for UAV/aliasing barriers (before={refs_a_before}, after={refs_a_after})"
+        );
+        assert!(
+            refs_b_after > refs_b_before,
+            "HostList must retain tex_b for aliasing barrier (before={refs_b_before}, after={refs_b_after})"
+        );
+
+        use windows::core::Interface;
+        assert_eq!(b_alias.first as usize, copy_a.texture.as_raw() as usize);
+        assert_eq!(b_alias.second as usize, copy_b.texture.as_raw() as usize);
+        // The two allocations do not alias. Execute the valid UAV barrier;
+        // the aliasing record above exercises translation and both list pins.
+        let barriers = [b_uav];
+        unsafe {
+            host_list.list.ResourceBarrier(std::slice::from_raw_parts(
+                barriers.as_ptr().cast(), barriers.len(),
+            ));
+        }
+        let weak = [std::sync::Arc::downgrade(&copy_a), std::sync::Arc::downgrade(&copy_b)];
+        drop((copy_a, copy_b));
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(tex_a), 0);
+        assert_eq!(release(tex_b), 0);
+        host_list.close();
+        host.execute(&[&host_list]);
+        let owners = weak.each_ref().map(|r| r.strong_count());
+        assert!(owners.iter().all(|&n| n > 0));
+        host_list.reset();
+        assert_eq!(weak.each_ref().map(|r| r.strong_count()), owners.map(|n| n - 1));
     }
 }

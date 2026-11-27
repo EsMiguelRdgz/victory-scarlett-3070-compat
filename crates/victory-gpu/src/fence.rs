@@ -82,6 +82,48 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// Owned COM reference to a guest `Fence` (`AddRef` on creation/clone,
+/// `Release` on drop) so queued queue-waits/signals and late signals cannot
+/// dereference a freed guest `Fence` if the title calls `Release()` early.
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+pub(crate) struct FenceRef(std::num::NonZeroUsize);
+
+#[cfg(windows)]
+impl FenceRef {
+    pub(crate) fn retain(this: This) -> Self {
+        let address = std::num::NonZeroUsize::new(this as usize).expect("queue fence must be non-null");
+        object::add_ref(this);
+        Self(address)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0.get() as This
+    }
+
+    pub(crate) fn completed(&self) -> u64 {
+        completed(self.as_this())
+    }
+
+    pub(crate) fn set(&self, value: u64) {
+        set(self.as_this(), value);
+    }
+}
+
+#[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        Self::retain(self.as_this())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }

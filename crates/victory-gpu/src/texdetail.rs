@@ -174,7 +174,7 @@ pub(crate) fn bound(view: &View, placed: Option<&View>, record: u64) {
         match crate::texture::staged_state(resource as This) {
             // No staging: a texture the card writes, or never uploaded.
             None => {
-                if crate::resource::host_resource(resource as This).is_some_and(crate::texture::title_written) {
+                if crate::resource::host_resource(resource as This).as_ref().is_some_and(crate::texture::title_written) {
                     NOT_UPLOADED
                 } else {
                     COMPLETE
