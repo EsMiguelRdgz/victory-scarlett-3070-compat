@@ -109,6 +109,8 @@ struct TableGroup {
     slot: u8,
     has_cbv: bool,
     has_uav: bool,
+    has_sampler: bool,
+    has_view: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
@@ -131,6 +133,8 @@ impl TablePlan {
                 slot,
                 has_cbv: false,
                 has_uav: false,
+                has_sampler: false,
+                has_view: false,
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
@@ -145,6 +149,8 @@ impl TablePlan {
             let group = &mut groups[i];
             group.has_cbv |= u.kind == ResourceType::Cbv;
             group.has_uav |= u.kind == ResourceType::Uav;
+            group.has_sampler |= u.kind == ResourceType::Sampler;
+            group.has_view |= u.kind != ResourceType::Sampler;
             group.max_dword = group.max_dword.max(u.table_offset_dwords);
             direct.push((i, group.entries.len()));
             group
@@ -2054,6 +2060,48 @@ impl State {
         }
     }
 
+    /// Checked byte offset for a required `RootType::Table` argument.
+    /// Returns `None` if the root argument is missing/not a table, lies outside
+    /// the bound heaps, is misaligned for its heap's descriptor stride, or has
+    /// no initialized host heap.
+    fn table_user_value(&self, compute: bool, slot: u8) -> Option<u32> {
+        let &Root::Table(handle) = self.roots_ref(compute).get(usize::from(slot))? else {
+            return None;
+        };
+        let heap = self.heap_of(handle)?;
+        let stride = if heap.samplers() { 16u64 } else { 32u64 };
+        if (handle - heap.start) % stride != 0 {
+            return None;
+        }
+        heap.host()?;
+        u32::try_from(handle - heap.start).ok()
+    }
+
+    /// Validates that a required `TableGroup` has a bound `Root::Table` handle
+    /// inside a compatible, aligned, host-initialized bound descriptor heap.
+    fn validate_table_group(
+        &self,
+        compute: bool,
+        group: &TableGroup,
+    ) -> Option<(u64, &'static crate::descriptor::Heap)> {
+        let &Root::Table(table) = self.roots_ref(compute).get(usize::from(group.slot))? else {
+            return None;
+        };
+        let heap = self.heap_of(table)?;
+        if group.has_sampler && group.has_view {
+            return None;
+        }
+        if group.has_sampler != heap.samplers() {
+            return None;
+        }
+        let stride = if heap.samplers() { 16u64 } else { 32u64 };
+        if (table - heap.start) % stride != 0 {
+            return None;
+        }
+        heap.host()?;
+        Some((table, heap))
+    }
+
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
@@ -2834,6 +2882,17 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
+                        None if u.root == RootType::Table => {
+                            let Some(offset) = self.table_user_value(compute, u.slot) else {
+                                once!(
+                                    slot = u.slot,
+                                    "a required descriptor table root argument is invalid or missing: dropping draw"
+                                );
+                                DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
+                                return false;
+                            };
+                            offset
+                        }
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
@@ -4463,7 +4522,7 @@ impl State {
             };
             let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
                 Some(m) => m.1,
-                None => self.user_value(true, slot, RootType::Table, 0),
+                None => self.table_user_value(true, slot)?,
             };
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
@@ -5068,9 +5127,34 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut ts = TableSplit::begin();
         let mut fresh = [0u64; 4];
+        let mut invalid = [0u64; 4];
+        let mut made = Few::default();
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
+            let Some((table, heap)) = self.validate_table_group(compute, group) else {
+                once!(
+                    slot,
+                    "a required descriptor table is missing, misaligned, or bound to an incompatible heap: dropping draw"
+                );
+                DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
+                invalid[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                made.push((slot, u32::MAX));
+                continue;
+            };
+            if heap.samplers() {
+                let in_range = table
+                    .checked_add(u64::from(group.max_dword) * 4)
+                    .and_then(|end| heap.index(end))
+                    .is_some();
+                if !in_range {
+                    once!(slot, "a required sampler descriptor table exceeds its heap: dropping draw");
+                    DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
+                    invalid[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                    made.push((slot, u32::MAX));
+                }
+                continue;
+            }
             let indexed_max_slot = group
                 .indexed
                 .iter()
@@ -5085,14 +5169,9 @@ impl State {
                 })
                 .max();
             let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host().is_some_and(|host| {
-                            group.needs_snapshot(heap, host.count(), table, indexed_max_slot)
-                        })
-                    }),
-                    _ => false,
-                };
+                || heap.host().is_some_and(|host| {
+                    group.needs_snapshot(heap, host.count(), table, indexed_max_slot)
+                });
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -5103,6 +5182,9 @@ impl State {
         // keeps the title's format for the shaders that read it as floats.
         let half: Vec<(u8, u32)> = HALF_PLACES.with_borrow(|h| h.clone());
         for &(slot, at) in &half {
+            if selected_slot(&invalid, slot) {
+                continue;
+            }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
@@ -5122,7 +5204,7 @@ impl State {
         ts.lap(0);
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
+            if !selected_slot(&invalid, group.slot) && !selected_slot(&fresh, group.slot) {
                 #[cfg(feature = "diagnostics")]
                 TableSplit::count(1);
                 self.table_entry(list, &group.entries[e], compute);
@@ -5130,24 +5212,19 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         ts.lap(1);
-        let mut made = Few::default();
         for group in &plan.groups {
             #[cfg(feature = "diagnostics")]
             ts.lap(6);
             let slot = group.slot;
-            if !selected_slot(&fresh, slot) {
+            if !selected_slot(&fresh, slot) || selected_slot(&invalid, slot) {
                 continue;
             }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            let Some((table, heap)) = self.validate_table_group(compute, group) else {
+                DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
+                made.push((slot, u32::MAX));
                 continue;
             };
             let entries = &group.entries;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
-            if heap.samplers() || (table - heap.start) % 32 != 0 {
-                continue;
-            }
             let Some(host) = heap.host() else {
                 DYNAMIC_DROPS.fetch_add(1, Ordering::Relaxed);
                 made.push((slot, u32::MAX));
@@ -6721,6 +6798,8 @@ mod tests {
             slot: 0,
             has_cbv: false,
             has_uav: false,
+            has_sampler: false,
+            has_view: true,
             max_dword: 0,
             entries: vec![victory_shader::UsedResource {
                 kind: victory_shader::ResourceType::Srv,
@@ -7020,6 +7099,126 @@ mod tests {
 
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(view_heap, 0x10);
         assert_eq!(release(view_heap), 0);
+    }
+
+    #[test]
+    fn invalid_fresh_and_direct_tables_fail_closed_without_rejecting_unused_roots() {
+        let Some(host_dev) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let host_list = host_dev.new_list().expect("host list");
+        let view_heap_ptr = crate::descriptor::test_shader_visible_heap(false, 64);
+        let sampler_heap_ptr = crate::descriptor::test_shader_visible_heap(true, 32);
+        let view_heap = crate::descriptor::heap(view_heap_ptr);
+        let sampler_heap = crate::descriptor::heap(sampler_heap_ptr);
+
+        let direct_view_plan = super::TablePlan::new(
+            &[victory_shader::UsedResource {
+                kind: victory_shader::ResourceType::Srv,
+                root: victory_shader::RootType::Table,
+                slot: 0,
+                user_data: 0,
+                table_offset_dwords: 0,
+                dwords: 4,
+                stride: 0,
+                lower_bound: 0,
+            }],
+            &[],
+        );
+        let fresh_cbv_plan = super::TablePlan::new(
+            &[victory_shader::UsedResource {
+                kind: victory_shader::ResourceType::Cbv,
+                root: victory_shader::RootType::Table,
+                slot: 0,
+                user_data: 0,
+                table_offset_dwords: 0,
+                dwords: 4,
+                stride: 0,
+                lower_bound: 0,
+            }],
+            &[],
+        );
+        let direct_sampler_plan = super::TablePlan::new(
+            &[victory_shader::UsedResource {
+                kind: victory_shader::ResourceType::Sampler,
+                root: victory_shader::RootType::Table,
+                slot: 0,
+                user_data: 0,
+                table_offset_dwords: 0,
+                dwords: 4,
+                stride: 0,
+                lower_bound: 0,
+            }],
+            &[],
+        );
+
+        let assert_fails = |state: &mut super::State, plan: &super::TablePlan, label: &str| {
+            let made = state.tables(&host_list, plan, true);
+            assert!(
+                made.iter().any(|&(slot, off)| slot == 0 && off == u32::MAX),
+                "{label}: expected fail-closed (0, u32::MAX), got {:?}",
+                made.to_vec()
+            );
+        };
+
+        // 1. Missing root table argument -> fails closed for both direct and fresh tables.
+        let mut s = super::State::default();
+        s.set_heaps(&[view_heap_ptr, sampler_heap_ptr]);
+        assert_eq!(s.table_user_value(true, 0), None);
+        assert_fails(&mut s, &direct_view_plan, "missing direct table");
+        assert_fails(&mut s, &fresh_cbv_plan, "missing fresh CBV table");
+
+        // 2. Wrong root argument kind (View instead of Table) -> fails closed.
+        s.set_view(true, 0, view_heap.start);
+        assert_eq!(s.table_user_value(true, 0), None);
+        assert_fails(&mut s, &direct_view_plan, "wrong-kind direct table");
+        assert_fails(&mut s, &fresh_cbv_plan, "wrong-kind fresh CBV table");
+
+        // 3. Handle outside bound heaps -> fails closed.
+        s.set_table(true, 0, 0xDEAD_0000);
+        assert_eq!(s.table_user_value(true, 0), None);
+        assert_fails(&mut s, &direct_view_plan, "unbound-heap direct table");
+        assert_fails(&mut s, &fresh_cbv_plan, "unbound-heap fresh CBV table");
+
+        // 4. Incompatible heap kind (sampler heap for view table; view heap for sampler table).
+        s.set_table(true, 0, sampler_heap.start);
+        assert_fails(&mut s, &direct_view_plan, "sampler heap on direct view table");
+        assert_fails(&mut s, &fresh_cbv_plan, "sampler heap on fresh CBV table");
+        s.set_table(true, 0, view_heap.start);
+        assert_fails(&mut s, &direct_sampler_plan, "view heap on direct sampler table");
+
+        // 5. Misaligned table handle (not 32-byte aligned for views, not 16-byte aligned for samplers).
+        s.set_table(true, 0, view_heap.start + 4);
+        assert_eq!(s.table_user_value(true, 0), None);
+        assert_fails(&mut s, &direct_view_plan, "misaligned direct view table");
+        assert_fails(&mut s, &fresh_cbv_plan, "misaligned fresh CBV table");
+        s.set_table(true, 0, sampler_heap.start + 4);
+        assert_eq!(s.table_user_value(true, 0), None);
+        assert_fails(&mut s, &direct_sampler_plan, "misaligned direct sampler table");
+
+        // 6. Valid required table on slot 0 WITH invalid/garbage unused root argument on slot 5:
+        //    must succeed without rejecting legitimate unused root arguments!
+        s.set_table(true, 0, view_heap.start + 32);
+        s.set_table(true, 5, 0xBAD0_0004); // unused slot 5 is invalid & misaligned
+        assert_eq!(s.table_user_value(true, 0), Some(32));
+        let made_direct = s.tables(&host_list, &direct_view_plan, true);
+        assert!(
+            !made_direct.iter().any(|&(_, off)| off == u32::MAX),
+            "valid direct table with invalid unused root slot 5 must succeed, got {:?}",
+            made_direct.to_vec()
+        );
+        let made_fresh = s.tables(&host_list, &fresh_cbv_plan, true);
+        assert!(
+            made_fresh.iter().any(|&(slot, off)| slot == 0 && off != u32::MAX),
+            "valid fresh CBV table with invalid unused root slot 5 must succeed, got {:?}",
+            made_fresh.to_vec()
+        );
+        s.tables_done();
+
+        let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(view_heap_ptr, 0x10);
+        assert_eq!(release(view_heap_ptr), 0);
+        assert_eq!(release(sampler_heap_ptr), 0);
     }
 
     #[test]
