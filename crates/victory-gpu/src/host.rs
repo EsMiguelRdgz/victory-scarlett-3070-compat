@@ -876,6 +876,19 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
+/// Unit tests whose outcome depends on how a hardware driver behaves where
+/// WARP differs (tiled layouts, depth bounds without the depth test): they
+/// run only with `VICTORY_TEST_HARDWARE_GPU=1` (one test thread, please: one
+/// GPU workload at a time) and say why when skipped.
+#[cfg(test)]
+pub(crate) fn needs_hardware_gpu(test: &str) -> bool {
+    if crate::switch::on("VICTORY_TEST_HARDWARE_GPU") {
+        return false;
+    }
+    eprintln!("{test}: needs the hardware GPU (VICTORY_TEST_HARDWARE_GPU=1, --test-threads=1); skipped");
+    true
+}
+
 /// The host GPU if it is made already.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
@@ -981,7 +994,13 @@ fn create() -> windows::core::Result<Host> {
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
+        // Unit tests: the software adapter too, unless a run asks for the
+        // physical GPU (`VICTORY_TEST_HARDWARE_GPU=1`). The harness runs
+        // tests on many threads at once; on hardware that is several GPU
+        // workloads at a time and a shader fault is a device removal.
+        let warp = (cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP"))
+            || (cfg!(test) && !crate::switch::on("VICTORY_TEST_HARDWARE_GPU"));
+        if warp {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");

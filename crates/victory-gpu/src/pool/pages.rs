@@ -1011,6 +1011,10 @@ mod tests {
     /// pages rest when it goes, the device stays.
     #[test]
     fn a_copy_on_pages_is_mapped_and_gives_its_pages_back() {
+        // (WARP's tiled layouts round past what pages accept.)
+        if crate::host::needs_hardware_gpu("a_copy_on_pages_is_mapped_and_gives_its_pages_back") {
+            return;
+        }
         let _card = crate::pool::tests::CARD_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         let desc = D3D12_RESOURCE_DESC {

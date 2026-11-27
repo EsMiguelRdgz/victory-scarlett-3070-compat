@@ -746,6 +746,10 @@ mod tests {
     /// the pattern from its new pages.
     #[test]
     fn a_moved_copy_keeps_its_texels() {
+        // (WARP's tiled layouts round past what pages accept.)
+        if crate::host::needs_hardware_gpu("a_moved_copy_keeps_its_texels") {
+            return;
+        }
         let _card = crate::pool::tests::CARD_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         let desc = |format, levels| D3D12_RESOURCE_DESC {
