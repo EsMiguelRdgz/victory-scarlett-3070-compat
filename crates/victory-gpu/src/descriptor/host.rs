@@ -1590,22 +1590,29 @@ impl HostHeap {
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
         let (heap, count, size) = if null == 0 {
-            match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
+            let Some(total) = count.checked_add(extra) else {
+                tracing::warn!(count, extra, sampler, "host descriptor heap size overflow");
+                return None;
+            };
+            match make(total) {
+                Ok(heap) => (heap, count, total),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
                     return None;
                 }
             }
         } else {
-            let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
+            let Some(size) = (if raw == 0 { null.checked_add(1) } else { raw.checked_mul(2) }) else {
+                tracing::warn!(count, null, raw, "host view heap size overflow");
+                return None;
+            };
+            let fitted = if count.checked_add(extra).is_some_and(|total| total <= null) {
                 count
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
                 tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
+                null.saturating_sub(extra)
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),

@@ -96,18 +96,33 @@ impl TableGroup {
         Some(&self.entries[self.by_descriptor[i].1])
     }
 
-    fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
+    fn needs_snapshot(
+        &self,
+        heap: &crate::descriptor::Heap,
+        host_count: u32,
+        table: u64,
+        indexed_max_slot: Option<u32>,
+    ) -> bool {
+        if !self.indexed.is_empty() && heap.count() > host_count {
+            return true;
+        }
         let index_at = |dword: u32| {
             table
                 .checked_add(u64::from(dword) * 4)
                 .and_then(|end| heap.index(end))
         };
+        if let Some(slot) = indexed_max_slot {
+            let indexed_out = slot
+                .checked_mul(8)
+                .and_then(index_at)
+                .is_none_or(|i| i >= host_count);
+            if indexed_out {
+                return true;
+            }
+        }
         match index_at(self.max_dword) {
             Some(i) => i >= host_count,
-            None => self
-                .entries
-                .iter()
-                .any(|u| index_at(u.table_offset_dwords).is_some_and(|i| i >= host_count)),
+            None => true,
         }
     }
 }
@@ -2047,6 +2062,16 @@ impl State {
                     ((s.gpu(address) - base) & 15) as u32
                 }),
                 _ => 0,
+            };
+        }
+        // Bound host view heap's guest-mirrored slot count (`HostHeap::count`),
+        // used to isolate guest-originated bindless indices from dynamic slots.
+        if kind == victory_shader::emit::USER_VIEW_COUNT {
+            return match self.heaps[0] {
+                0 => 0,
+                h => crate::descriptor::heap(h as This)
+                    .host()
+                    .map_or(0, |host| host.count()),
             };
         }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
@@ -4919,11 +4944,25 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
+            let indexed_max_slot = group
+                .indexed
+                .iter()
+                .map(|index| {
+                    let constant = self.user_value(
+                        compute,
+                        index.constant_slot,
+                        RootType::Constants,
+                        index.constant_dword,
+                    );
+                    index.byte_offset.wrapping_add(constant << index.shift) / 32
+                })
+                .max();
             let needs_snapshot = group.has_cbv
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                        heap.host().is_some_and(|host| {
+                            group.needs_snapshot(heap, host.count(), table, indexed_max_slot)
+                        })
                     }),
                     _ => false,
                 };
@@ -6538,6 +6577,79 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    #[test]
+    fn indexed_view_past_host_count_requires_snapshot() {
+        let heap_ptr = crate::descriptor::test_shader_visible_heap(false, 256);
+        let heap = crate::descriptor::heap(heap_ptr);
+        let group = super::TableGroup {
+            slot: 0,
+            has_cbv: false,
+            has_uav: false,
+            max_dword: 0,
+            entries: vec![victory_shader::UsedResource {
+                kind: victory_shader::ResourceType::Srv,
+                root: victory_shader::RootType::Table,
+                slot: 0,
+                user_data: 0,
+                table_offset_dwords: 0,
+                dwords: 4,
+                stride: 0,
+                lower_bound: 0,
+            }],
+            indexed: vec![victory_shader::resource::RootIndexedView {
+                table_slot: 0,
+                constant_slot: 1,
+                constant_dword: 0,
+                shift: 5,
+                byte_offset: 0,
+            }],
+            by_descriptor: vec![(0, 0)],
+        };
+        // Host view heap capped at 192 guest slots; indexed view can reach slot 192..255.
+        assert!(
+            group.needs_snapshot(heap, 192, heap.start, Some(0)),
+            "TableGroup::needs_snapshot must return true when indexed views can reach >= host_count"
+        );
+        // Uncapped heap (host_count == 256), indexed view pointing at slot 256 (out of range)
+        // must also trigger snapshot/validation rather than binding raw offsets.
+        assert!(
+            group.needs_snapshot(heap, 256, heap.start, Some(256)),
+            "TableGroup::needs_snapshot must return true when indexed slot is >= host_count"
+        );
+        // Uncapped heap, indexed view within [0..256) does not need snapshot.
+        assert!(
+            !group.needs_snapshot(heap, 256, heap.start, Some(4)),
+            "in-range indexed view on uncapped heap should not force snapshot"
+        );
+        let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_ptr, 0x10);
+        assert_eq!(release(heap_ptr), 0);
+    }
+
+    #[test]
+    fn host_word_reports_independent_bound_heap_capacities() {
+        let heap_a = crate::descriptor::test_shader_visible_heap(false, 64);
+        let heap_b = crate::descriptor::test_shader_visible_heap(false, 128);
+        let mut state = super::State::default();
+        // No view heap bound -> 0.
+        assert_eq!(
+            state.host_word(true, victory_shader::emit::USER_VIEW_COUNT, 0, 0, None),
+            0
+        );
+        state.set_heaps(&[heap_a]);
+        assert_eq!(
+            state.host_word(true, victory_shader::emit::USER_VIEW_COUNT, 0, 0, None),
+            64
+        );
+        state.set_heaps(&[heap_b]);
+        assert_eq!(
+            state.host_word(true, victory_shader::emit::USER_VIEW_COUNT, 0, 0, None),
+            128
+        );
+        let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_a, 0x10);
+        assert_eq!(release(heap_a), 0);
+        assert_eq!(release(heap_b), 0);
     }
 }
 

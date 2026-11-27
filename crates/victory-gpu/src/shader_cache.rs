@@ -449,8 +449,15 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_reject_damage() {
-        let bytes = encode(&shader());
-        assert_eq!(decode(&bytes), Some(shader()));
+        let mut s = shader();
+        s.user_data.push(UserData {
+            index: 9,
+            slot: 0,
+            root: RootType::Other(victory_shader::emit::USER_VIEW_COUNT),
+            dword: 0,
+        });
+        let bytes = encode(&s);
+        assert_eq!(decode(&bytes), Some(s));
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);

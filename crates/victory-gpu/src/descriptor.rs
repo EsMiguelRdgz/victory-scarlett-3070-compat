@@ -110,6 +110,11 @@ impl Heap {
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
     }
 
+    /// The descriptor count requested by the guest.
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
+    }
+
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
@@ -1550,6 +1555,23 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+pub(crate) fn test_shader_visible_heap(samplers: bool, count: u32) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let desc = HeapDesc {
+        kind: if samplers { SAMPLERS } else { VIEWS_KIND },
+        count,
+        flags: SHADER_VISIBLE,
+        nodes: 0,
+    };
+    let extended = Extended(desc, Placement { address: 0, size: 0 });
+    let mut out = std::ptr::null();
+    let hr = create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut out);
+    assert_eq!(hr, crate::object::S_OK, "create_heap failed: {hr:#x}");
+    out
+}
 
 #[cfg(test)]
 mod tests {
