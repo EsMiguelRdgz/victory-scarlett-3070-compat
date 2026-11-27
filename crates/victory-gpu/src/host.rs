@@ -1275,8 +1275,10 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
-/// A host command list and its allocator, always used together.
-static PRELUDE_IDLE: std::sync::Mutex<Vec<Prelude>> = std::sync::Mutex::new(Vec::new());
+/// A host command list and its allocator, always used together, paired with the
+/// host GPU fence value of the last submission that executed it (`0` if never
+/// submitted).
+static PRELUDE_IDLE: std::sync::Mutex<Vec<(u64, Prelude)>> = std::sync::Mutex::new(Vec::new());
 
 const PRELUDE_IDLE_MOST: usize = 64;
 
@@ -1291,11 +1293,15 @@ fn max_preludes() -> usize {
 
 struct PreludeSlot {
     inner: OnceLock<Option<Prelude>>,
+    last_fence: std::sync::atomic::AtomicU64,
 }
 
 impl PreludeSlot {
     fn new() -> Self {
-        Self { inner: OnceLock::new() }
+        Self {
+            inner: OnceLock::new(),
+            last_fence: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     fn set(&self, prelude: Option<Prelude>) -> Result<(), Option<Prelude>> {
@@ -1308,15 +1314,23 @@ impl PreludeSlot {
     {
         self.inner.get_or_init(f).as_ref()
     }
+
+    fn mark_submitted(&self, fence_value: u64) {
+        self.last_fence.fetch_max(fence_value, Ordering::Release);
+    }
 }
 
 impl Drop for PreludeSlot {
     fn drop(&mut self) {
         let old = std::mem::replace(&mut self.inner, OnceLock::new());
         if let Some(prelude) = old.into_inner().flatten() {
+            let fence_value = self.last_fence.load(Ordering::Acquire);
             let mut idle = PRELUDE_IDLE.lock().unwrap_or_else(|e| e.into_inner());
             if idle.len() < max_preludes() {
-                idle.push(prelude);
+                idle.push((fence_value, prelude));
+            } else if fence_value > 0 {
+                drop(idle);
+                retire(prelude);
             }
         }
     }
@@ -4445,10 +4459,21 @@ impl Host {
     }
 
     /// An allocator and a closed list for a prelude.
+    ///
+    /// Only recycles a pooled prelude whose last submitted GPU fence value has
+    /// completed (or `0` if it was never submitted), preventing `Reset()` on an
+    /// in-flight command allocator.
     fn make_prelude(&self) -> Option<Prelude> {
-        if let Some(prelude) = PRELUDE_IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            return Some(prelude);
+        // SAFETY: plain fence query on our live host fence.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let ready = |fence_value: u64| {
+            fence_value == 0 || (completed != u64::MAX && completed >= fence_value)
+        };
+        let mut idle = PRELUDE_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = idle.iter().rposition(|(fence_value, _)| ready(*fence_value)) {
+            return Some(idle.swap_remove(pos).1);
         }
+        drop(idle);
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -6092,10 +6117,12 @@ impl Host {
         if shape::on() {
             shape::measure(runs);
         }
+        let mut preludes_used: Vec<&HostList> = Vec::new();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
+                preludes_used.push(list);
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -6178,6 +6205,9 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
+            for list in &preludes_used {
+                list.prelude.mark_submitted(*submitted);
+            }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -6235,6 +6265,9 @@ impl Host {
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
+            for list in &preludes_used {
+                list.prelude.mark_submitted(*submitted);
+            }
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -11959,6 +11992,122 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    /// P5-1: Dropping a `PreludeSlot` whose command list is still in flight on
+    /// the host queue must not allow `make_prelude()` to hand out the same
+    /// `ID3D12CommandAllocator` until the submission's GPU fence has completed.
+    #[test]
+    fn prelude_allocator_is_not_reused_while_in_flight() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        let host = super::host().expect("WARP host device");
+
+        // Drain any pre-existing idle preludes so we observe our own deterministically.
+        super::PRELUDE_IDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let slot = super::PreludeSlot::new();
+        let prelude = host.make_prelude().expect("first prelude");
+        let first_raw = prelude.0.as_raw();
+        let first_list: ID3D12CommandList = prelude.1.cast().expect("cast command list");
+        let _ = slot.set(Some(prelude));
+
+        // Pause the host queue behind a gate fence so the submitted prelude is
+        // deterministically in flight. A drop guard guarantees the gate is
+        // always released even if an assertion fails.
+        struct GateGuard(ID3D12Fence);
+        impl Drop for GateGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = self.0.Signal(1);
+                }
+            }
+        }
+        let gate: ID3D12Fence = unsafe {
+            host.device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("gate fence")
+        };
+        let _guard = GateGuard(gate.clone());
+
+        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        *submitted += 1;
+        let target = *submitted;
+        slot.mark_submitted(target);
+        unsafe {
+            host.queue.Wait(&gate, 1).expect("queue wait on gate");
+            host.queue.ExecuteCommandLists(&[Some(first_list)]);
+            host.queue.Signal(&host.fence, target).expect("signal host fence");
+        }
+        assert!(
+            unsafe { host.fence.GetCompletedValue() } < target,
+            "prelude submission must still be in flight behind gate fence"
+        );
+
+        // Drop the PreludeSlot while its prelude is still in flight.
+        drop(slot);
+
+        let second = host.make_prelude().expect("second prelude");
+        let second_raw = second.0.as_raw();
+
+        // Release gate and wait for the in-flight prelude to finish before asserting.
+        drop(_guard);
+        unsafe {
+            host.fence
+                .SetEventOnCompletion(target, host.event)
+                .expect("set event");
+            super::WaitForSingleObject(host.event, super::INFINITE);
+        }
+        drop(submitted);
+
+        assert_ne!(
+            second_raw, first_raw,
+            "make_prelude() reused an ID3D12CommandAllocator while its submission was still in flight"
+        );
+
+        // Now that the fence has completed, the retired prelude may be safely reused and reset.
+        let third = host.make_prelude().expect("third prelude");
+        assert_eq!(third.0.as_raw(), first_raw, "completed prelude should be recyclable");
+        unsafe {
+            third.0.Reset().expect("reset completed prelude allocator");
+        }
+        if let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() {
+            let count = unsafe { queue.GetNumStoredMessages() };
+            let mut errors = Vec::new();
+            for i in 0..count {
+                let mut len = 0usize;
+                unsafe {
+                    let _ = queue.GetMessage(i, None, &mut len);
+                }
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u64; len.div_ceil(8)];
+                let msg = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if unsafe { queue.GetMessage(i, Some(msg), &mut len) }.is_ok() {
+                    let m = unsafe { &*msg };
+                    if m.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION
+                        || m.Severity == D3D12_MESSAGE_SEVERITY_ERROR
+                    {
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                m.pDescription,
+                                m.DescriptionByteLength.saturating_sub(1),
+                            )
+                        };
+                        errors.push(String::from_utf8_lossy(bytes).into_owned());
+                    }
+                }
+            }
+            unsafe { queue.ClearStoredMessages() };
+            assert!(errors.is_empty(), "D3D12 Debug Layer errors: {errors:?}");
+        }
+        drop(second);
+        drop(third);
     }
 }
 
