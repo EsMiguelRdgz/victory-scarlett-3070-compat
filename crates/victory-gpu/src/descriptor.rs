@@ -205,10 +205,39 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// Whether any shader-visible heap has deferred live-slot overwrites waiting
+/// for in-flight GPU work to settle (P2-4).
+#[cfg(windows)]
+static DEFERRED_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
 pub(crate) struct SyncedHeaps(Option<u64>);
+
+#[cfg(windows)]
+impl SyncedHeaps {
+    /// Waits for the begun heap sync round and returns `true` if any live
+    /// shader-visible descriptor overwrites were deferred because GPU work was
+    /// in flight (P2-4).
+    pub(crate) fn finish(mut self) -> bool {
+        self.wait();
+        DEFERRED_SYNC.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn wait(&mut self) {
+        let Some(mine) = self.0.take() else {
+            return;
+        };
+        let began = std::time::Instant::now();
+        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while rounds.1 < mine {
+            rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(rounds);
+        SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
@@ -253,6 +282,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     last = std::time::Instant::now();
                     Over
                 });
+                // P2-4: never run speculative `sync_early` passes while
+                // asynchronous GPU work is in flight; wait for an explicit
+                // submission sync or idle GPU.
+                if !asked && crate::host::has_in_flight_work() {
+                    continue;
+                }
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 let _ = std::panic::catch_unwind(sync_heaps);
@@ -275,16 +310,35 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
 #[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
-        let Some(mine) = self.0 else {
-            return;
+        self.wait();
+    }
+}
+
+/// Flushes live shader-visible descriptor overwrites that were deferred by
+/// [`sync_heaps`] while GPU flights were in flight (P2-4). Call only after
+/// in-flight GPU work has settled.
+#[cfg(windows)]
+pub(crate) fn flush_deferred_heaps() {
+    if !DEFERRED_SYNC.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(host), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
+            continue;
         };
-        let began = std::time::Instant::now();
-        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-        while rounds.1 < mine {
-            rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+        let step = u64::from(step);
+        let deferred = host.take_deferred_sync();
+        if deferred.is_empty() {
+            continue;
         }
-        drop(rounds);
-        SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::land::each_view(true, deferred.len().div_ceil(SYNC_AT_A_TIME), &|n| {
+            for &index in deferred.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
+                host.mirror(index, start + u64::from(index) * step, false);
+            }
+        });
     }
 }
 
@@ -311,6 +365,7 @@ pub(crate) fn sync_heaps() {
     let mut kinds = [0u64; 5];
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
+    let in_flight = crate::host::has_in_flight_work();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -332,6 +387,11 @@ pub(crate) fn sync_heaps() {
             for &index in before.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
+                } else if in_flight && !host.shows_none(index) {
+                    // P2-4: defer overwriting an already-mirrored live slot until
+                    // in-flight GPU work completes.
+                    host.defer_sync(index);
+                    DEFERRED_SYNC.store(true, std::sync::atomic::Ordering::Release);
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
@@ -457,7 +517,14 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(SYNC_AT_A_TIME), &|n| {
             for &index in make.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
+                if in_flight && !host.shows_none(index) {
+                    // P2-4: defer overwriting an already-mirrored live slot until
+                    // in-flight GPU work completes.
+                    host.defer_sync(index);
+                    DEFERRED_SYNC.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
             }
         });
         spent[2] += since(began);
@@ -1941,5 +2008,107 @@ mod tests {
 
         let release = slot::<extern "system" fn(This) -> u32>(heap_ptr, 0x10);
         assert_eq!(release(heap_ptr), 0);
+    }
+
+    /// P2-4: While asynchronous GPU work is in flight, `sync_heaps` must not
+    /// overwrite already-mirrored live shader-visible descriptor slots in place;
+    /// it may populate previously-empty slots immediately, and must defer live
+    /// slot overwrites until in-flight GPU work settles and `flush_deferred_heaps`
+    /// runs.
+    #[cfg(windows)]
+    #[test]
+    fn in_flight_work_defers_live_slot_overwrite_without_blocking_empty_slots() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::host::FORCE_IN_FLIGHT.store(false, Ordering::Release);
+                DEFERRED_SYNC.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset;
+        let Some(_) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 16,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let host = heap(h).host().expect("host sampler heap");
+
+        let mut src_a = [0u64; 2];
+        let mut src_b = [0u64; 2];
+        let sampler_a = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+        let sampler_b = [0, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+        create_sampler(std::ptr::null(), &sampler_a, src_a.as_mut_ptr() as u64);
+        create_sampler(std::ptr::null(), &sampler_b, src_b.as_mut_ptr() as u64);
+
+        // Idle GPU: populate slot 5 with sampler A.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_a.as_ptr().cast::<u8>(), memory.cast::<u8>().add(5 * 16), 16);
+        }
+        sync_heaps();
+        assert!(host.made(5));
+        let key_a = host.test_made_key(5).expect("slot 5 must have key A");
+        assert_ne!(key_a, 0);
+
+        // Simulate in-flight GPU work: overwrite live slot 5 with sampler B and
+        // populate previously-empty slot 6 with sampler B.
+        crate::host::FORCE_IN_FLIGHT.store(true, Ordering::Release);
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_b.as_ptr().cast::<u8>(), memory.cast::<u8>().add(5 * 16), 16);
+            std::ptr::copy_nonoverlapping(src_b.as_ptr().cast::<u8>(), memory.cast::<u8>().add(6 * 16), 16);
+        }
+        sync_heaps();
+
+        // Previously-empty slot 6 must be mirrored immediately without stalling.
+        assert!(host.made(6), "empty slot 6 must mirror immediately while GPU work is in flight");
+        let key_b = host.test_made_key(6).expect("slot 6 must have key B");
+        assert_ne!(key_b, key_a);
+
+        // Live slot 5 must NOT have been mutated while GPU work is in flight.
+        assert_eq!(
+            host.test_made_key(5),
+            Some(key_a),
+            "live mirrored slot 5 must not be overwritten while GPU work is in flight"
+        );
+        assert!(host.test_deferred_sync_len() >= 1);
+        assert!(DEFERRED_SYNC.load(Ordering::Acquire));
+
+        // Once in-flight work settles, flushing deferred sync applies slot 5's update.
+        crate::host::FORCE_IN_FLIGHT.store(false, Ordering::Release);
+        flush_deferred_heaps();
+        assert_eq!(
+            host.test_made_key(5),
+            Some(key_b),
+            "flushing deferred overwrites after settle must update slot 5 to key B"
+        );
+        assert_eq!(host.test_deferred_sync_len(), 0);
+        assert!(!DEFERRED_SYNC.load(Ordering::Acquire));
+
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 }

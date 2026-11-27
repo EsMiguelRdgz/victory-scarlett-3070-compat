@@ -3120,6 +3120,20 @@ fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
+#[cfg(test)]
+pub(crate) static FORCE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any asynchronous GPU submission (`execute_late`) is currently in
+/// flight and may still be reading live shader-visible descriptor slots.
+pub(crate) fn has_in_flight_work() -> bool {
+    #[cfg(test)]
+    if FORCE_IN_FLIGHT.load(Ordering::Acquire) {
+        return true;
+    }
+    flying()
+}
+
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
 /// before they are settled, if so. Preparing reads title memory on the
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
@@ -6232,7 +6246,13 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
-        drop(heaps_synced);
+        if heaps_synced.finish() {
+            // P2-4: `sync_heaps` deferred destructive overwrites of already-mirrored
+            // live shader-visible slots while flights were in flight. Settle only
+            // those flights now and flush the deferred overwrites before submitting.
+            self.settle(&mut submitted, WHY_SYNC);
+            crate::descriptor::flush_deferred_heaps();
+        }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();

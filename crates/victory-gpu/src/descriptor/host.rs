@@ -144,6 +144,9 @@ pub(crate) struct HostHeap {
     /// New ones of them that wait for a draw ([`HostHeap::copied_wait`]),
     /// by the frame they were found in.
     waiting: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,
+    /// Already-mirrored slots whose overwrite was deferred by `sync_heaps`
+    /// while GPU work was in flight (P2-4), flushed after in-flight work settles.
+    deferred_sync: Mutex<Vec<u32>>,
     /// The slots made from a texture whose memory was found away, with what
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
@@ -1667,6 +1670,7 @@ impl HostHeap {
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
+            deferred_sync: Mutex::new(Vec::new()),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
@@ -1852,6 +1856,34 @@ impl HostHeap {
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
+    }
+
+    /// Records a live mirrored slot whose overwrite was deferred until
+    /// in-flight GPU work completes (P2-4).
+    pub(crate) fn defer_sync(&self, index: u32) {
+        self.deferred_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(index);
+    }
+
+    /// Takes all deferred live-slot overwrites to mirror after in-flight GPU
+    /// work has settled (P2-4).
+    pub(crate) fn take_deferred_sync(&self) -> Vec<u32> {
+        let mut slots = std::mem::take(&mut *self.deferred_sync.lock().unwrap_or_else(|e| e.into_inner()));
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_made_key(&self, index: u32) -> Option<u64> {
+        self.made.get(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_deferred_sync_len(&self) -> usize {
+        self.deferred_sync.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
