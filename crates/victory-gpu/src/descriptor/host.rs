@@ -1634,12 +1634,6 @@ impl HostHeap {
         crate::holders::region(cpu, u64::from(size) * u64::from(step), if sampler { "sampler heap, CPU side" } else { "view heap, CPU side" });
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let strides = (!sampler)
             .then(|| {
                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
@@ -1653,6 +1647,7 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let placed = std::sync::Arc::<Mutex<Spans>>::default();
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -1684,34 +1679,56 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
-            placed: {
-                let spans = std::sync::Arc::<Mutex<Spans>>::default();
-                if !sampler {
-                    PLACED_SPANS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(std::sync::Arc::downgrade(&spans));
-                }
-                spans
-            },
+            placed: std::sync::Arc::clone(&placed),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // null instead. Never expose an uninitialized descriptor heap.
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
-            tracing::warn!(error = %e, "host descriptor heap not made null");
+            tracing::error!(error = %e, count, size, sampler, "host descriptor heap null initialization failed; rejecting uninitialized heap");
+            return None;
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
+        if !sampler {
+            PLACED_SPANS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(std::sync::Arc::downgrade(&placed));
+        }
         Some(h)
     }
+}
 
+#[cfg(test)]
+thread_local! {
+    /// Deterministic fault injection for P1-3: forces `HostHeap::fill_null` to fail.
+    pub(crate) static FAIL_FILL_NULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
+        #[cfg(test)]
+        if FAIL_FILL_NULL.get() {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8007_000E_u32 as i32, // E_OUTOFMEMORY
+            )));
+        }
         const BLOCK: u32 = 1 << 16;
-        let Some(host) = host() else { return Ok(()) };
+        let Some(host) = host() else {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8000_4005_u32 as i32, // E_FAIL
+            )));
+        };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
@@ -6486,5 +6503,26 @@ mod format_view_tests {
         assert_eq!(alpha_reads_one(rrra), 5 << 9 | 1 << 12);
         let constants = 4 | 5 << 3 | 4 << 6 | 5 << 9 | 1 << 12;
         assert_eq!(alpha_reads_one(constants), constants);
+    }
+
+    #[test]
+    fn failed_null_initialization_rejects_uninitialized_heap() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::FAIL_FILL_NULL.set(false);
+            }
+        }
+        let _reset = Reset;
+        let Some(_) = super::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        super::FAIL_FILL_NULL.set(true);
+        let made = super::HostHeap::new(false, 64);
+        assert!(
+            made.is_none(),
+            "HostHeap::new must return None when fill_null fails instead of exposing uninitialized descriptor memory"
+        );
     }
 }

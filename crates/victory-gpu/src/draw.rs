@@ -2548,6 +2548,69 @@ impl State {
 
     /// The rest of [`State::bind`]: heaps, depth, root signature, pipeline,
     /// and per stage the root arguments, tables and views.
+    /// Binds the host descriptor heaps matching `self.heaps`.
+    ///
+    /// When the guest bound a heap (`self.heaps[i] != 0`) whose host heap
+    /// failed initialization (`host() == None`), refuses to substitute a
+    /// fallback heap and returns `false` so the draw is dropped. Fallback
+    /// heaps are used only when the guest did not bind a heap of that kind.
+    fn bind_descriptor_heaps(&mut self, list: &HostList) -> bool {
+        if self.host_heaps_set && self.host_heaps == self.heaps {
+            return true;
+        }
+        let mut view_heap: Option<ID3D12DescriptorHeap> = None;
+        let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+        let mut bound_view = false;
+        let mut bound_sampler = false;
+        for &h in &self.heaps {
+            if h == 0 {
+                continue;
+            }
+            let title_heap = crate::descriptor::heap(h as This);
+            let is_sampler = title_heap.samplers();
+            if is_sampler {
+                bound_sampler = true;
+            } else {
+                bound_view = true;
+            }
+            let Some(host_heap) = title_heap.host() else {
+                once!(
+                    is_sampler,
+                    "a bound descriptor heap has no initialized host heap: refusing fallback substitution and dropping draw"
+                );
+                return false;
+            };
+            if is_sampler {
+                sampler_heap = Some(host_heap.heap.clone());
+            } else {
+                view_heap = Some(host_heap.heap.clone());
+            }
+        }
+        if !bound_view {
+            view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
+        }
+        if !bound_sampler {
+            sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
+        }
+        let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+        if let Some(h) = view_heap {
+            list.keep(&h);
+            heaps.push(Some(h));
+        }
+        if let Some(h) = sampler_heap {
+            list.keep(&h);
+            heaps.push(Some(h));
+        }
+        if !heaps.is_empty() {
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps) };
+        }
+        self.host_heaps = self.heaps;
+        self.host_heaps_set = true;
+        self.host_roots = [0; 2];
+        true
+    }
+
     fn bind_rest(
         &mut self,
         list: &HostList,
@@ -2567,44 +2630,8 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
-        if !self.host_heaps_set || self.host_heaps != self.heaps {
-            let mut view_heap: Option<ID3D12DescriptorHeap> = None;
-            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
-            for &h in &self.heaps {
-                if h == 0 {
-                    continue;
-                }
-                let title_heap = crate::descriptor::heap(h as This);
-                if let Some(host_heap) = title_heap.host() {
-                    if title_heap.samplers() {
-                        sampler_heap = Some(host_heap.heap.clone());
-                    } else {
-                        view_heap = Some(host_heap.heap.clone());
-                    }
-                }
-            }
-            if view_heap.is_none() {
-                view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
-            }
-            if sampler_heap.is_none() {
-                sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
-            }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-            if let Some(h) = view_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if !heaps.is_empty() {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
-            }
-            self.host_heaps = self.heaps;
-            self.host_heaps_set = true;
-            self.host_roots = [0; 2];
+        if !self.bind_descriptor_heaps(list) {
+            return false;
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -6774,6 +6801,68 @@ mod tests {
 
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_ptr, 0x10);
         assert_eq!(release(heap_ptr), 0);
+    }
+
+    #[test]
+    fn failed_bound_heap_rejects_fallback_substitution() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::descriptor::host::FAIL_FILL_NULL.set(false);
+            }
+        }
+        let _reset = Reset;
+        let Some(host_dev) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let host_list = host_dev.new_list().expect("host list");
+        let heap_ptr = crate::descriptor::test_shader_visible_heap(false, 64);
+
+        // Inject null-initialization failure on the bound guest view heap.
+        crate::descriptor::host::FAIL_FILL_NULL.set(true);
+        let mut state = super::State::default();
+        state.set_heaps(&[heap_ptr]);
+        assert!(
+            !state.bind_descriptor_heaps(&host_list),
+            "bound guest heap with failed host initialization must reject fallback substitution"
+        );
+        assert!(
+            !state.host_heaps_set,
+            "failed heap binding must not cache host_heaps_set = true"
+        );
+
+        // Clearing the transient failure must allow Heap::host() to initialize
+        // (not permanently poisoned by OnceLock) and bind cleanly.
+        crate::descriptor::host::FAIL_FILL_NULL.set(false);
+        assert!(
+            state.bind_descriptor_heaps(&host_list),
+            "heap must recover after transient initialization failure"
+        );
+        assert!(state.host_heaps_set);
+
+        // When no guest heap is bound (heaps == [0, 0]), fallback heaps remain permitted.
+        let mut unbound = super::State::default();
+        assert!(
+            unbound.bind_descriptor_heaps(&host_list),
+            "unbound descriptor heaps should bind fallback heaps"
+        );
+        assert!(unbound.host_heaps_set);
+
+        let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_ptr, 0x10);
+        assert_eq!(release(heap_ptr), 0);
+    }
+
+    #[test]
+    fn debug_layer_checks_descriptor_heap_integrity() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        host.check_debug_layer(|| {
+            oversized_and_fragmented_dynamic_tables_fail_closed();
+            failed_bound_heap_rejects_fallback_substitution();
+        });
     }
 }
 

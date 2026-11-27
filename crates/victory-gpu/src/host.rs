@@ -12162,6 +12162,21 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         drop(third);
     }
 
+    impl super::Host {
+        pub(crate) fn check_debug_layer(&self, f: impl FnOnce()) {
+            let Some(queue) = &self.messages else {
+                eprintln!("VICTORY_UNAVAILABLE: enabled D3D12 Debug Layer and InfoQueue required");
+                return;
+            };
+            // SAFETY: live InfoQueue on the singleton host device.
+            unsafe { queue.ClearStoredMessages() };
+            super::ASSERT_DEBUG_MESSAGES.with(|flag| flag.set(true));
+            f();
+            self.log_messages();
+            super::ASSERT_DEBUG_MESSAGES.with(|flag| flag.set(false));
+        }
+    }
+
     #[test]
     fn debug_layer_checks_barriers_and_prelude() {
         let Some(host) = super::host() else { return };
