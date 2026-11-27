@@ -1368,7 +1368,7 @@ mod tests {
             let needs: Vec<u64> = (0..9).map(|mip| l.bytes_from(mip)).collect();
             assert!(needs.windows(2).all(|w| w[0] >= w[1]), "{needs:?}");
             assert!(needs[3] * 4 < l.size, "{needs:?}");
-            let tiled: Vec<u8> = (0..l.size).map(|i| (i * 7 >> 3) as u8).collect();
+            let tiled: Vec<u8> = (0..l.size).map(|i| ((i * 7) >> 3) as u8).collect();
             for mip in 1..9 {
                 let m = l.mips[mip as usize];
                 let pitch = m.width as usize * 8;
@@ -1377,7 +1377,11 @@ mod tests {
                     l.detile(tiled, mip, 0, &mut linear, pitch, pitch * m.height as usize).map(|()| linear)
                 };
                 let len = l.bytes_from(mip) as usize;
-                assert_eq!(read(&tiled[..len]), read(&tiled));
+                assert_eq!(
+                    read(&tiled[..len]).expect("the exact prefix must detile"),
+                    read(&tiled).expect("the complete source must detile"),
+                    "swizzle {swizzle:?}, mip {mip}"
+                );
                 assert_eq!(read(&tiled[..len - 1]), Err(Error::TooSmall));
             }
         }

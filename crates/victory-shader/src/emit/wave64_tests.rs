@@ -206,13 +206,13 @@ fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
     assert_ne!(tree, in_a_row, "these terms tell the tree from another order");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+        eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 hardware device; not run");
         return;
     };
     let (root, pso) = match host.compute_pipeline(&shader) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("the hardware device does not take this program (waves of 32?): {e}; not run");
+            eprintln!("VICTORY_UNAVAILABLE: the hardware device does not take this program (waves of 32?): {e}; not run");
             return;
         }
     };
@@ -310,13 +310,13 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
 fn dispatched(shader: &HostShader, constants: &[u32]) -> Option<u32> {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+        eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 hardware device; not run");
         return None;
     };
     let (root, pso) = match host.compute_pipeline(shader) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("the hardware device does not take this program (waves of 64?): {e}; not run");
+            eprintln!("VICTORY_UNAVAILABLE: the hardware device does not take this program (waves of 64?): {e}; not run");
             return None;
         }
     };
@@ -490,11 +490,11 @@ fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         let Ok(host) = Host::new(false) else {
-            eprintln!("no SM 6.6 hardware device; not run");
+            eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 hardware device; not run");
             return;
         };
         let Ok((root, pso)) = host.compute_pipeline(&shader) else {
-            eprintln!("the hardware device does not take this program; not run");
+            eprintln!("VICTORY_UNAVAILABLE: the hardware device does not take this program; not run");
             return;
         };
         let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
@@ -564,13 +564,13 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     // both halves, whichever half's lanes take the branch.
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+        eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 hardware device; not run");
         return;
     };
     let (root, pso) = match host.compute_pipeline(&shader) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("the hardware device does not take this program (waves of 32?): {e}; not run");
+            eprintln!("VICTORY_UNAVAILABLE: the hardware device does not take this program (waves of 32?): {e}; not run");
             return;
         }
     };
@@ -603,11 +603,11 @@ fn a_wave_or_inside(skip: u32, name: &str) {
 /// of the UAV; None (and a line) without a device that takes it.
 fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
     let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+        eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 hardware device; not run");
         return None;
     };
     let Ok((root, pso)) = host.compute_pipeline(shader) else {
-        eprintln!("the hardware device does not take this program; not run");
+        eprintln!("VICTORY_UNAVAILABLE: the hardware device does not take this program; not run");
         return None;
     };
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
@@ -732,7 +732,10 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
         .unwrap();
     assert_eq!((limit.slot, limit.dword), (0, 64));
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(true) else { return };
+    let Ok(host) = Host::new(true) else {
+        eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 WARP device");
+        return;
+    };
     let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
     for count in [0u32, 1, 7, 63, 64, 65, 74, 77, 127, 128] {
         let mut constants = vec![0; shader.user_data_dwords() as usize];
@@ -1012,13 +1015,13 @@ fn paired(native: &NativeProgram) -> HostShader {
 /// zeroed dwords, which come back; None (and a line) without a device that takes it.
 fn run_paired(shader: &HostShader, constants: [u32; 4], dwords: u32) -> Option<Vec<u32>> {
     let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+        eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 hardware device; not run");
         return None;
     };
     let (root, pso) = match host.compute_pipeline(shader) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("the hardware device does not take this program: {e}; not run");
+            eprintln!("VICTORY_UNAVAILABLE: the hardware device does not take this program: {e}; not run");
             return None;
         }
     };
@@ -1482,7 +1485,10 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         v.validate(&mut shader.dxil.clone()).unwrap_or_else(|e| panic!("DXIL validation: {e}"));
     }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else { return };
+    let Ok(host) = Host::new(false) else {
+        eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 hardware device");
+        return;
+    };
     let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
     for (count, active, expected_or) in [(45u32, 45usize, 0x007F_FFFFu32), (1, 1, 1), (33, 33, 0x1_FFFF), (0, 64, u32::MAX)] {
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];

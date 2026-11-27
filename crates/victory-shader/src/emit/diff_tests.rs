@@ -4,7 +4,7 @@
 //!
 //! Needs `VICTORY_CONSOLE_DXC` (the console SDK's `dxc.exe`) and a PC
 //! `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's); skipped
-//! without them. Set `VICTORY_WARP=1` to draw on WARP.
+//! without them. Runs on WARP unless the hardware test gate is enabled.
 
 use std::path::{Path, PathBuf};
 
@@ -715,13 +715,13 @@ fn user_data(s: &HostShader, k: &[u32; 4]) -> Vec<u32> {
 #[test]
 fn translated_shaders_draw_as_pc_ones() {
     let Some((console, pc)) = tools() else {
-        eprintln!("no console or PC compiler; skipped");
+        eprintln!("VICTORY_UNAVAILABLE: no console or PC compiler; skipped");
         return;
     };
-    let host = match Host::new(false) {
+    let host = match Host::new(super::host::test_prefers_warp()) {
         Ok(host) => host,
         Err(e) => {
-            eprintln!("no SM 6.6 device ({e}); skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 device ({e}); skipped");
             return;
         }
     };
@@ -776,6 +776,10 @@ fn translated_shaders_draw_as_pc_ones() {
     };
     let mut failures = Vec::new();
     let only = std::env::var("VICTORY_DIFF_ONLY").ok();
+    assert!(
+        CASES.iter().any(|c| only.as_ref().is_none_or(|name| name == c.0)),
+        "no synthetic case matches VICTORY_DIFF_ONLY={only:?}"
+    );
     for (name, src) in CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
@@ -851,6 +855,8 @@ fn translated_shaders_draw_as_pc_ones() {
             )
             .unwrap();
 
+        assert_eq!(ours.len(), 16 * 16, "{name}: translated image size");
+        assert_eq!(theirs.len(), 16 * 16, "{name}: reference image size");
         let worst = ours
             .iter()
             .flatten()
@@ -874,13 +880,13 @@ fn translated_shaders_draw_as_pc_ones() {
 #[test]
 fn translated_mesh_shaders_draw_as_pc_ones() {
     let Some((console, pc)) = tools() else {
-        eprintln!("no console or PC compiler; skipped");
+        eprintln!("VICTORY_UNAVAILABLE: no console or PC compiler; skipped");
         return;
     };
-    let host = match Host::new(false) {
+    let host = match Host::new(super::host::test_prefers_warp()) {
         Ok(host) => host,
         Err(e) => {
-            eprintln!("no SM 6.6 device ({e}); skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 device ({e}); skipped");
             return;
         }
     };
@@ -898,6 +904,10 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
     };
     let mut failures = Vec::new();
     let only = std::env::var("VICTORY_DIFF_ONLY").ok();
+    assert!(
+        MS_CASES.iter().any(|c| only.as_ref().is_none_or(|name| name == c.0)),
+        "no synthetic case matches VICTORY_DIFF_ONLY={only:?}"
+    );
     for &(name, groups, src) in MS_CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
@@ -951,6 +961,8 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
                 &draw(vec![(0, Root::Constants(k.to_vec()))], groups),
             )
             .unwrap();
+        assert_eq!(ours.len(), 16 * 16, "{name}: translated image size");
+        assert_eq!(theirs.len(), 16 * 16, "{name}: reference image size");
         let worst = ours
             .iter()
             .flatten()
@@ -994,13 +1006,13 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
 fn float_semantics_are_the_consoles() {
     use super::host::{Dispatch, View};
     let Some((console, _)) = tools() else {
-        eprintln!("no console compiler; skipped");
+        eprintln!("VICTORY_UNAVAILABLE: no console compiler; skipped");
         return;
     };
-    let host = match Host::new(false) {
+    let host = match Host::new(super::host::test_prefers_warp()) {
         Ok(host) => host,
         Err(e) => {
-            eprintln!("no SM 6.6 device ({e}); skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 device ({e}); skipped");
             return;
         }
     };
@@ -1086,13 +1098,13 @@ fn close(a: u32, b: u32) -> bool {
 fn translated_compute_matches_pc() {
     use super::host::{Dispatch, Stride, View};
     let Some((console, pc)) = tools() else {
-        eprintln!("no console or PC compiler; skipped");
+        eprintln!("VICTORY_UNAVAILABLE: no console or PC compiler; skipped");
         return;
     };
-    let host = match Host::new(false) {
+    let host = match Host::new(super::host::test_prefers_warp()) {
         Ok(host) => host,
         Err(e) => {
-            eprintln!("no SM 6.6 device ({e}); skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 device ({e}); skipped");
             return;
         }
     };
@@ -1186,7 +1198,12 @@ fn translated_compute_matches_pc() {
     };
     let mut failures = Vec::new();
     let only = std::env::var("VICTORY_DIFF_ONLY").ok();
-    let warp = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+    let warp = super::host::test_prefers_warp();
+    assert!(
+        CS_CASES.iter().any(|c| only.as_ref().is_none_or(|name| name == c.0)),
+        "no synthetic case matches VICTORY_DIFF_ONLY={only:?}"
+    );
+    let mut checked = 0;
     for (name, src) in CS_CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
@@ -1217,7 +1234,7 @@ fn translated_compute_matches_pc() {
         let (root_t, pso_t) = match host.compute_pipeline(&cs_c) {
             Ok(p) => p,
             // WARP runs no fixed wave size of 64.
-            Err(e) if std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1") => {
+            Err(e) if super::host::test_prefers_warp() => {
                 eprintln!("{name}: skipped on WARP ({e})");
                 continue;
             }
@@ -1271,7 +1288,10 @@ fn translated_compute_matches_pc() {
         let ours = host.dispatch(&root_t, &pso_t, &dispatch(roots));
         if name.starts_with("terminates") {
             match ours {
-                Ok(_) => eprintln!("{name}: finished"),
+                Ok(_) => {
+                    checked += 1;
+                    eprintln!("{name}: finished");
+                }
                 Err(e) => failures.push(format!("{name}: {e}")),
             }
             continue;
@@ -1310,12 +1330,19 @@ fn translated_compute_matches_pc() {
                 ]),
             )
             .unwrap();
+        assert_eq!(ours.len(), theirs.len(), "{name}: UAV count");
+        assert!(!ours.is_empty(), "{name}: no UAV output");
+        for (actual, reference) in ours.iter().zip(&theirs) {
+            assert_eq!(actual.len(), reference.len(), "{name}: UAV length");
+            assert!(!actual.is_empty(), "{name}: empty UAV");
+        }
         let mismatch = ours
             .iter()
             .flatten()
             .zip(theirs.iter().flatten())
             .enumerate()
             .find(|(_, (a, b))| !close(**a, **b));
+        checked += 1;
         match mismatch {
             None => eprintln!("{name}: equal"),
             Some((at, (a, b))) => failures.push(format!(
@@ -1327,4 +1354,7 @@ fn translated_compute_matches_pc() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{failures:#?}");
+    if checked == 0 {
+        eprintln!("VICTORY_UNAVAILABLE: no selected compute case could run on this backend");
+    }
 }

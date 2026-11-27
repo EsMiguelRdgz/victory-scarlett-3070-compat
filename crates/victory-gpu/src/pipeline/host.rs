@@ -1278,11 +1278,11 @@ mod tests {
             return; // no host GPU here
         };
         if !host.mesh_shaders() {
-            eprintln!("no host mesh shader support; skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no host mesh shader support; skipped");
             return;
         }
         let Some(dxc) = dxc() else {
-            eprintln!("no PC dxc.exe; skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no PC dxc.exe; skipped");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1379,11 +1379,11 @@ mod tests {
             return;
         };
         if !host.depth_bounds() {
-            eprintln!("no host depth bounds support; skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no host depth bounds support; skipped");
             return;
         }
         let Some(dxc) = dxc() else {
-            eprintln!("no PC dxc.exe; skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no PC dxc.exe; skipped");
             return;
         };
         let dir = tempfile::tempdir().unwrap();

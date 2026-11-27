@@ -58,6 +58,8 @@ pub enum Buffers {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Explicitly select the verified software adapter for synthetic replays.
+    pub warp: bool,
     pub loops: u32,
     /// Put back, before each run, what the run before changed.
     pub restore: bool,
@@ -113,6 +115,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
+            warp: false,
             loops: 5,
             restore: true,
             detailed: false,
@@ -572,7 +575,7 @@ impl Player {
         let folder = find(folder)?;
         let began = Instant::now();
         let frame = Frame::read(&folder.join("frame.bin"))?;
-        let (device, info) = make_device(&frame, options.debug, options.breadcrumbs)?;
+        let (device, info) = make_device(&frame, options.debug, options.breadcrumbs, options.warp)?;
         // SAFETY: plain creation and queries.
         let (queue, frequency) = unsafe {
             let queue: ID3D12CommandQueue =
@@ -3410,7 +3413,12 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
+fn make_device(
+    frame: &Frame,
+    debug: bool,
+    breadcrumbs: bool,
+    warp: bool,
+) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
     // SAFETY: plain creation and queries.
     unsafe {
         if debug {
@@ -3435,6 +3443,14 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
+        }
+        if warp {
+            let adapter = crate::host::warp_adapter()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            let device = device.context("no WARP device")?;
+            let info = device.cast::<ID3D12InfoQueue>().ok();
+            return Ok((device, info));
         }
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
         let mut adapter = None;

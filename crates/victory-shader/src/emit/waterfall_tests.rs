@@ -147,6 +147,9 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
         out.push((label, words[0].clone()));
     }
+    if out.is_empty() {
+        eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 device for shader dispatch");
+    }
     out
 }
 

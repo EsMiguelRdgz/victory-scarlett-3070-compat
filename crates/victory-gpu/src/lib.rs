@@ -49,6 +49,9 @@ mod book;
 mod holders; // (fox F) VICTORY_HOLDERS: which buffer of ours lies where in the PC's memory
 #[cfg(windows)]
 mod host;
+#[cfg(all(test, windows))]
+#[path = "../../../tests/support/hardware_gpu.rs"]
+mod hardware_gpu;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

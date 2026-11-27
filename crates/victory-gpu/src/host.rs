@@ -61,6 +61,8 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    #[cfg(test)]
+    _hardware_lease: Option<std::os::windows::io::OwnedHandle>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -882,10 +884,10 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 /// GPU workload at a time) and say why when skipped.
 #[cfg(test)]
 pub(crate) fn needs_hardware_gpu(test: &str) -> bool {
-    if crate::switch::on("VICTORY_TEST_HARDWARE_GPU") {
+    if crate::hardware_gpu::authorized() {
         return false;
     }
-    eprintln!("{test}: needs the hardware GPU (VICTORY_TEST_HARDWARE_GPU=1, --test-threads=1); skipped");
+    eprintln!("VICTORY_UNAVAILABLE: {test} requires an authorized physical GPU");
     true
 }
 
@@ -898,7 +900,7 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| {
+    let host = HOST.get_or_init(|| {
         // (Fox port C) The runtime's real unmappings (`hlehooks`, coder A's hle
         // side) reach `VICTORY_UNMAP_EXACT` / `VICTORY_WINDOW_UNMAP`.
         crate::hlehooks::on_title_memory_unmapped(title_memory_really_unmapped);
@@ -911,7 +913,12 @@ pub(crate) fn host() -> Option<&'static Host> {
             None
         }
     }})
-    .as_ref()
+    .as_ref();
+    #[cfg(test)]
+    if host.is_none() {
+        eprintln!("VICTORY_UNAVAILABLE: no host D3D12 device");
+    }
+    host
 }
 
 /// (Fox port C) The runtime really unmapped `[at, at + len)`: host copies of
@@ -998,8 +1005,18 @@ fn create() -> windows::core::Result<Host> {
         // physical GPU (`VICTORY_TEST_HARDWARE_GPU=1`). The harness runs
         // tests on many threads at once; on hardware that is several GPU
         // workloads at a time and a shader fault is a device removal.
-        let warp = (cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP"))
-            || (cfg!(test) && !crate::switch::on("VICTORY_TEST_HARDWARE_GPU"));
+        let warp = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP");
+        #[cfg(test)]
+        let warp = warp || !crate::hardware_gpu::authorized();
+        #[cfg(test)]
+        let hardware_lease = if warp {
+            None
+        } else {
+            Some(crate::hardware_gpu::acquire().map_err(|reason| {
+                eprintln!("VICTORY_UNAVAILABLE: {reason}");
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+            })?)
+        };
         if warp {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
@@ -1089,6 +1106,8 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            #[cfg(test)]
+            _hardware_lease: hardware_lease,
         })
     }
 }

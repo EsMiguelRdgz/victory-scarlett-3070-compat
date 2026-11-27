@@ -2180,10 +2180,10 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn stub_pipeline_is_created() {
-        let host = match super::host::Host::new(false) {
+        let host = match super::host::Host::new(true) {
             Ok(host) => host,
             Err(e) => {
-                eprintln!("no SM 6.6 device ({e}); skipped");
+                eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 WARP device ({e})");
                 return;
             }
         };
@@ -2344,6 +2344,7 @@ mod tests {
             v.validate(&mut ps.dxil.clone()).unwrap();
         }
         let ms = triangle_mesh_to(TRIANGLE, 1.3).unwrap();
+        let mut ran = false;
         for (label, warp) in [("hardware", false), ("warp", true)] {
             let Ok(host) = Host::new(warp) else {
                 continue;
@@ -2384,6 +2385,10 @@ mod tests {
                 })
                 .collect();
             assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
+            ran = true;
+        }
+        if !ran {
+            eprintln!("VICTORY_UNAVAILABLE: no mesh dispatch for the sample fixture");
         }
     }
 
@@ -2562,7 +2567,7 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
+                    texels.len() == 16 * 16 && texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
                     "{label}, {prim:#x}: {lit} of 256 texels lit"
                 );
             }
@@ -2570,7 +2575,7 @@ mod tests {
             ran += 1;
         }
         if ran == 0 {
-            eprintln!("no device with mesh shaders; skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no device with mesh shaders");
         }
     }
 
@@ -2807,7 +2812,7 @@ mod tests {
         }
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(host) = super::host::Host::new(true) else {
-            eprintln!("no software adapter; the dispatch is skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no software adapter for the dispatch");
             return;
         };
         let cs = super::HostShader {
@@ -2963,7 +2968,7 @@ mod tests {
             v.validate(&mut dxil).unwrap();
         }
         #[cfg(windows)]
-        if let Ok(host) = super::host::Host::new(false) {
+        if let Ok(host) = super::host::Host::new(true) {
             let cs = super::HostShader {
                 stage: super::HwStage::Cs,
                 dxil,
@@ -3606,7 +3611,7 @@ mod barycentric_tests {
             eprintln!("partial interpolation renders correctly on {backend}");
         }
         if ran == 0 {
-            eprintln!("no SM 6.6 host with barycentrics; GPU checks skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 host with barycentrics");
         }
     }
 

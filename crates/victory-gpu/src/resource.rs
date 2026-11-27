@@ -4277,7 +4277,7 @@ mod tests {
     fn the_rgb9e5_stand_in_keeps_its_precision_and_range() {
         use victory_formats::packed_float::{RGB9E5_MAX, mantissa_bits, round_trip};
         if std::env::var_os("VICTORY_RGB9E5_STAND_IN").is_some() {
-            eprintln!("VICTORY_RGB9E5_STAND_IN set: the default is not what runs; skipped");
+            eprintln!("VICTORY_UNAVAILABLE: VICTORY_RGB9E5_STAND_IN set: the default is not what runs; skipped");
             return;
         }
         let to = rgb9e5_stand_in();

@@ -660,6 +660,7 @@ void main() {
         worker: Clamp,
         /// Last, so given up last.
         _turn: std::sync::MutexGuard<'static, ()>,
+        _hardware_lease: Option<std::os::windows::io::OwnedHandle>,
     }
 
     /// The software adapter is one test's at a time. Two tests that compile
@@ -680,6 +681,13 @@ void main() {
 
         /// On the software adapter, or the first one (for measurements).
         fn on(software: bool) -> Option<Self> {
+            let hardware_lease = if software {
+                None
+            } else {
+                Some(crate::hardware_gpu::acquire().map_err(|reason| {
+                    eprintln!("VICTORY_UNAVAILABLE: {reason}");
+                }).ok()?)
+            };
             let turn = warp_turn();
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
@@ -724,6 +732,7 @@ void main() {
                     clamp,
                     worker,
                     _turn: turn,
+                    _hardware_lease: hardware_lease,
                 })
             }
         }
@@ -893,6 +902,7 @@ void main() {
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
         let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP indirect test harness");
             return;
         };
         let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
@@ -1770,6 +1780,10 @@ void main(uint3 t : SV_DispatchThreadID) {
     #[test]
     #[ignore]
     fn new_blocks_under_readers() {
+        if !crate::hardware_gpu::authorized() {
+            eprintln!("VICTORY_UNAVAILABLE: the subprocess benchmark requires physical GPU authorization");
+            return;
+        }
         if let Ok(way) = std::env::var("VICTORY_BLOCK_WAY") {
             return new_blocks(&way);
         }
@@ -1781,7 +1795,7 @@ void main(uint3 t : SV_DispatchThreadID) {
             let fresh = way.starts_with("fresh-");
             for n in 0..if way == "never" { 1 } else if fresh { times * 5 } else { times } {
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["indirect::tests::new_blocks_under_readers", "--exact", "--ignored", "--nocapture"])
+                    .args(["indirect::tests::new_blocks_under_readers", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
                     .env("VICTORY_BLOCK_WAY", way)
                     .env("VICTORY_BENCH_S", if fresh { "3" } else { &seconds })
                     .output()
@@ -2097,6 +2111,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     #[test]
     fn warp_count_buffer_ignores_garbage_tail_and_preserves_source() {
         let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP indirect test harness");
             return;
         };
         const KIND_DISPATCH: u32 = 2;
@@ -2308,6 +2323,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     #[test]
     fn warp_window_leaves_unfilled_slots_empty_and_uncharged() {
         let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP indirect test harness");
             return;
         };
         const KIND_MESH: u32 = 10;
@@ -2381,6 +2397,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     #[test]
     fn warp_budget_saturates_without_wraparound_and_preserves_draw_fields() {
         let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP indirect test harness");
             return;
         };
         const KIND_INDEXED: u32 = 1;
@@ -2794,6 +2811,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     #[test]
     fn warp_window_executions_read_their_records_with_no_barrier_between() {
         let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP indirect test harness");
             return;
         };
         const KIND_DISPATCH: u32 = 2;
@@ -3075,6 +3093,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     #[test]
     fn warp_batch_clamps_as_the_clamp_of_one_does() {
         let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP indirect test harness");
             return;
         };
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
@@ -3156,6 +3175,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     #[test]
     fn warp_batch_charges_every_execution() {
         let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP indirect test harness");
             return;
         };
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
@@ -3451,6 +3471,7 @@ void work() {
         stamps: ID3D12QueryHeap,
         back: ID3D12Resource,
         card: String,
+        _hardware_lease: std::os::windows::io::OwnedHandle,
     }
 
     fn texture(
@@ -3583,6 +3604,9 @@ void work() {
         /// The default adapter, as the layer takes it; `None` without one
         /// or on a software adapter.
         fn new() -> Option<Self> {
+            let hardware_lease = crate::hardware_gpu::acquire().map_err(|reason| {
+                eprintln!("VICTORY_UNAVAILABLE: {reason}");
+            }).ok()?;
             let vs = compile(DRAW, s!("corner"), s!("vs_5_1")).ok()?;
             let ps = [
                 compile(DRAW, s!("first"), s!("ps_5_1")).ok()?,
@@ -3736,6 +3760,7 @@ void work() {
                 list.ClearDepthStencilView(depth_written, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
                 let [first_target, second_target] = target;
                 let mut rig = Rig {
+                    _hardware_lease: hardware_lease,
                     queue,
                     allocator,
                     list,
@@ -3912,7 +3937,7 @@ void work() {
     #[ignore = "a measurement on the card: run it by name with --ignored --nocapture"]
     fn bare_command_cost() {
         let Some(mut rig) = Rig::new() else {
-            eprintln!("no hardware adapter, or our shaders did not compile; skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no hardware adapter, or our shaders did not compile; skipped");
             return;
         };
         eprintln!("bare command cost on {}: {DRAWS} one-triangle draws into {WIDTH}x{HEIGHT}, three batches each", rig.card);

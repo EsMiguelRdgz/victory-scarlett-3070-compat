@@ -267,6 +267,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         None => None,
     };
     let options = Options {
+        warp: false,
         loops: r.loops.max(1),
         restore: !r.no_restore,
         detailed: matches!(r.timing, Timing::Detailed),

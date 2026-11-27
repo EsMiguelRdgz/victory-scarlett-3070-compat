@@ -171,7 +171,6 @@ fn permlane_rows_and_inactive_sources() {
             eprintln!("{backend} cannot hold two 16-lane rows; GPU checks skipped");
             continue;
         }
-        ran += 1;
         eprintln!("permlane: testing row and EXEC cases on {backend}");
         for wave64 in [false, true] {
             if options.WaveLaneCountMin > if wave64 { 64 } else { 32 } {
@@ -218,6 +217,7 @@ fn permlane_rows_and_inactive_sources() {
                                             },
                                         )
                                         .expect("dispatch permlane");
+                                    ran += 1;
                                     for t in 0..THREADS {
                                         let pos = t % 16;
                                         let packed =
@@ -250,6 +250,6 @@ fn permlane_rows_and_inactive_sources() {
         eprintln!("permlane: all row and EXEC cases passed on {backend}");
     }
     if ran == 0 {
-        eprintln!("no SM 6.6 device with 32-lane rows; GPU checks skipped");
+        eprintln!("VICTORY_UNAVAILABLE: no dispatch with the required wave size and row width");
     }
 }

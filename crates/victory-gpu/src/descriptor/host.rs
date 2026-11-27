@@ -5896,7 +5896,7 @@ mod tests {
     #[test]
     fn dynamic_search_can_find_a_run_across_the_cursor() {
         let Some(heap) = HostHeap::new(false, 4) else {
-            eprintln!("no host descriptor heap; skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no host descriptor heap; skipped");
             return;
         };
         let first = heap.dynamic(1).unwrap();

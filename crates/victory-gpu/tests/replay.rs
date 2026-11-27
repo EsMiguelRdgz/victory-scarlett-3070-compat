@@ -1604,10 +1604,19 @@ fn a_frame_is_recorded_and_replayed() {
             D3D12GetDebugInterface(&mut layer).unwrap();
             layer.unwrap().EnableDebugLayer();
         }
-        let _ = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device);
+        let result = (|| -> windows::core::Result<()> {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter()?;
+            assert_ne!(adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+        })();
+        if let Err(e) = result {
+            eprintln!("VICTORY_UNAVAILABLE: WARP FL 12.0: {e}");
+            return;
+        }
     }
     let Some(device) = device else {
-        eprintln!("no adapter: skipped");
+        eprintln!("VICTORY_UNAVAILABLE: WARP returned no device");
         return;
     };
     let own = table_of(&device);
@@ -1708,6 +1717,7 @@ fn a_frame_is_recorded_and_replayed() {
     );
 
     let plain = Options {
+        warp: true,
         loops: 3,
         ..Default::default()
     };
@@ -1826,7 +1836,7 @@ fn a_frame_is_recorded_and_replayed() {
         compare: true,
         merge_barriers: true,
         loops: 2,
-        ..Default::default()
+        ..plain
     };
     let both = play::replay(dir.path(), &o).unwrap();
     assert_eq!(both.len(), 2);

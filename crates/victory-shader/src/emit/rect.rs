@@ -433,8 +433,8 @@ mod tests {
     #[cfg(windows)]
     fn rectangles_are_drawn_whole() {
         use super::super::host::{Draw, Host};
-        let Ok(host) = Host::new(false) else {
-            eprintln!("no SM 6.6 device; skipped");
+        let Ok(host) = Host::new(true) else {
+            eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 WARP device");
             return;
         };
         let (vs, ps) = pass_through();

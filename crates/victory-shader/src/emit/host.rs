@@ -13,8 +13,19 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+#[cfg(test)]
+#[path = "../../../../tests/support/hardware_gpu.rs"]
+mod hardware_gpu;
+
+#[cfg(test)]
+pub(super) fn test_prefers_warp() -> bool {
+    !hardware_gpu::authorized() || std::env::var_os("VICTORY_WARP").is_some_and(|v| v == "1")
+}
+
 pub struct Host {
     pub device: ID3D12Device,
+    #[cfg(test)]
+    _hardware_lease: Option<std::os::windows::io::OwnedHandle>,
 }
 
 /// What the stage declares that a pipeline must match.
@@ -65,7 +76,14 @@ fn err(e: windows::core::Error) -> String {
 impl Host {
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
+        #[cfg(not(test))]
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        #[cfg(test)]
+        let hardware_lease = if warp {
+            None
+        } else {
+            Some(hardware_gpu::acquire()?)
+        };
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
@@ -83,6 +101,17 @@ impl Host {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                #[cfg(test)]
+                if adapter
+                    .cast::<IDXGIAdapter1>()
+                    .map_err(err)?
+                    .GetDesc1()
+                    .map_err(err)?
+                    .Flags
+                    & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                {
+                    return Err("DXGI returned a non-software adapter for WARP".into());
+                }
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -119,7 +148,11 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Host {
+                device,
+                #[cfg(test)]
+                _hardware_lease: hardware_lease,
+            })
         }
     }
 

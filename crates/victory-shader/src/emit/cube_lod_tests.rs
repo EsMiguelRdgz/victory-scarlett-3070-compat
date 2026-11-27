@@ -108,6 +108,7 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
         MaxAnisotropy: 1,
         ..Default::default()
     };
+    let mut ran = false;
     for (name, warp) in [("WARP", true), ("hardware", false)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {name} device; skipped");
@@ -135,5 +136,9 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
         let levels: Vec<_> = out[0].iter().copied().map(f32::from_bits).collect();
         let expected = cases.map(|(_, _, _, mip)| mip);
         assert_eq!(levels.as_slice(), expected, "{name}");
+        ran = true;
+    }
+    if !ran {
+        eprintln!("VICTORY_UNAVAILABLE: no SM 6.6 device for the cube LOD fixture");
     }
 }

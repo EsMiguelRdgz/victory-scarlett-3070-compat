@@ -7,6 +7,9 @@
 //! memory) and `BIG_FOLDER` (a temporary one) change it.
 #![cfg(all(windows, feature = "diagnostics"))]
 
+#[path = "../../../tests/support/hardware_gpu.rs"]
+mod hardware_gpu;
+
 use std::mem::ManuallyDrop;
 use std::time::Instant;
 
@@ -325,6 +328,13 @@ impl Big {
 #[test]
 #[ignore = "takes gigabytes of the card's memory and the disk"]
 fn a_frame_of_a_titles_size() {
+    let _hardware_lease = match hardware_gpu::acquire() {
+        Ok(lease) => lease,
+        Err(reason) => {
+            eprintln!("VICTORY_UNAVAILABLE: {reason}");
+            return;
+        }
+    };
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: plain creation.
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap() };

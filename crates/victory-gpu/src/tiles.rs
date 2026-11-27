@@ -874,6 +874,7 @@ void look() {
         step: &'static str,
         /// On the card, not on the software adapter.
         card: bool,
+        _hardware_lease: Option<std::os::windows::io::OwnedHandle>,
     }
 
     impl Rig {
@@ -884,6 +885,13 @@ void look() {
             // SAFETY: plain object creation on a device of our own.
             unsafe {
                 let card = std::env::var_os("VICTORY_TILES_TEST_CARD").is_some_and(|v| v == "1");
+                let hardware_lease = if card {
+                    Some(crate::hardware_gpu::acquire().map_err(|reason| {
+                        eprintln!("VICTORY_UNAVAILABLE: {reason}");
+                    }).ok()?)
+                } else {
+                    None
+                };
                 // The debug layer, before the device is made: a call that
                 // is not well formed is then refused and named by the
                 // runtime, not handed to the driver.
@@ -934,6 +942,7 @@ void look() {
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
                 Some(Rig {
+                    _hardware_lease: hardware_lease,
                     device,
                     queue,
                     allocator,
@@ -1526,7 +1535,7 @@ void look() {
     #[ignore = "on the card: run it by name with --ignored --nocapture"]
     fn levels_on_demand_on_the_card() {
         let Some(mut rig) = Rig::new() else {
-            eprintln!("no adapter with tiled resources of tier 2, or no debug layer for a run on the card; skipped");
+            eprintln!("VICTORY_UNAVAILABLE: no adapter with tiled resources of tier 2, or no debug layer for a run on the card; skipped");
             return;
         };
         rig.check("the device made");
