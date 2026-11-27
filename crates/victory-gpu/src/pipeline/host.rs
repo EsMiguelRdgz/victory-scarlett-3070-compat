@@ -33,6 +33,11 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(super) depth_format: DXGI_FORMAT,
     pub(super) samples: DXGI_SAMPLE_DESC,
+    /// Render target slots (bit per slot) whose title format stores no
+    /// alpha and whose host stand-in does (R9G9B9E5 in RGBA16F,
+    /// [`crate::resource::alpha_implied`]): their blending takes
+    /// destination alpha as 1 ([`GraphicsState::implied_alpha_blended`]).
+    pub(super) implied_alpha: u8,
 }
 
 impl Default for GraphicsState {
@@ -87,6 +92,7 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            implied_alpha: 0,
         }
     }
 }
@@ -225,6 +231,7 @@ impl GraphicsState {
             targets,
             depth_format: self.depth_format,
             samples: self.samples,
+            implied_alpha: self.implied_alpha,
         }
     }
 }
@@ -305,20 +312,31 @@ impl GraphicsState {
                     self.topology =
                         D3D12_PRIMITIVE_TOPOLOGY_TYPE(data.cast::<i32>().read_unaligned())
                 }
-                15 => {
-                    self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
-                    for f in &mut self.targets.RTFormats {
-                        f.0 = crate::resource::target_format(crate::resource::pc_format(
-                            f.0 as u32,
-                        )) as i32;
-                    }
-                }
+                15 => self.take_targets(
+                    data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned(),
+                    crate::resource::target_format,
+                ),
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => {}
+            }
+        }
+    }
+
+    /// The title's render target formats, as the host has them (`host`:
+    /// [`crate::resource::target_format`]), noting the slots whose alpha
+    /// is implied ([`GraphicsState::implied_alpha`]).
+    pub(crate) fn take_targets(&mut self, title: D3D12_RT_FORMAT_ARRAY, host: impl Fn(u32) -> u32) {
+        self.targets = title;
+        self.implied_alpha = 0;
+        for (i, f) in self.targets.RTFormats.iter_mut().enumerate() {
+            let own = crate::resource::pc_format(f.0 as u32);
+            f.0 = host(own) as i32;
+            if crate::resource::alpha_implied(own, f.0 as u32) {
+                self.implied_alpha |= 1 << i;
             }
         }
     }
@@ -368,6 +386,48 @@ impl GraphicsState {
         }
         for i in fix {
             self.blend.RenderTarget[i].BlendEnable = false.into();
+        }
+    }
+
+    /// Blending into stand-in targets with alpha for title formats without
+    /// ([`GraphicsState::implied_alpha`]) as into the title's format: its
+    /// destination alpha is 1, so DEST_ALPHA is ONE, INV_DEST_ALPHA ZERO
+    /// and SRC_ALPHA_SAT's min(As, 1 - Ad) is 0 for colour (D3D11.3 17.1;
+    /// measured on WARP against R11G11B10, which stores no alpha). Whatever
+    /// the stand-in's alpha holds then never reaches its colour.
+    pub(crate) fn implied_alpha_blended(&mut self) {
+        let count = (self.targets.NumRenderTargets as usize).min(8);
+        let slots: Vec<usize> = (0..count).filter(|&i| self.implied_alpha & (1 << i) != 0).collect();
+        if slots.is_empty() {
+            return;
+        }
+        // One blend for every target: each its own, so that only the
+        // stand-in's changes.
+        if !self.blend.IndependentBlendEnable.as_bool() {
+            self.blend.RenderTarget = [self.blend.RenderTarget[0]; 8];
+            self.blend.IndependentBlendEnable = true.into();
+        }
+        // A factor with destination alpha 1. In the alpha factors, the
+        // colour ones take alpha too (DEST_COLOR is Ad there).
+        let colour = |b: D3D12_BLEND| match b {
+            D3D12_BLEND_DEST_ALPHA => D3D12_BLEND_ONE,
+            D3D12_BLEND_INV_DEST_ALPHA | D3D12_BLEND_SRC_ALPHA_SAT => D3D12_BLEND_ZERO,
+            other => other,
+        };
+        let alpha = |b: D3D12_BLEND| match b {
+            D3D12_BLEND_DEST_ALPHA | D3D12_BLEND_DEST_COLOR | D3D12_BLEND_SRC_ALPHA_SAT => D3D12_BLEND_ONE,
+            D3D12_BLEND_INV_DEST_ALPHA | D3D12_BLEND_INV_DEST_COLOR => D3D12_BLEND_ZERO,
+            other => other,
+        };
+        for i in slots {
+            let t = &mut self.blend.RenderTarget[i];
+            if !t.BlendEnable.as_bool() {
+                continue;
+            }
+            t.SrcBlend = colour(t.SrcBlend);
+            t.DestBlend = colour(t.DestBlend);
+            t.SrcBlendAlpha = alpha(t.SrcBlendAlpha);
+            t.DestBlendAlpha = alpha(t.DestBlendAlpha);
         }
     }
 
@@ -1679,5 +1739,97 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+}
+
+/// M2b: blending into stand-in targets (WARP).
+#[cfg(test)]
+mod stand_in_blend_tests {
+    use super::*;
+    use crate::fixture::{Warp, blend, constant_ps, f16_to_f32, tex_desc};
+
+    /// What a host that renders no R9G9B9E5 (NVIDIA; WARP does) has for the
+    /// title's target formats: [`crate::resource::target_format`]'s
+    /// stand-ins, without asking the host.
+    fn refusing_host(format: u32) -> u32 {
+        match format {
+            86 | 115 => 28,
+            67 => crate::resource::rgb9e5_stand_in(),
+            f => f,
+        }
+    }
+
+    /// The state of a title pipeline whose targets are `formats` (the
+    /// title's numbering) on a host that renders no R9G9B9E5.
+    fn state_with_targets(formats: &[u32], blends: &[D3D12_RENDER_TARGET_BLEND_DESC], independent: bool) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        let mut title = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: formats.len() as u32, ..Default::default() };
+        for (to, &f) in title.RTFormats.iter_mut().zip(formats) {
+            *to = DXGI_FORMAT(f as i32);
+        }
+        g.take_targets(title, refusing_host);
+        for (to, b) in g.blend.RenderTarget.iter_mut().zip(blends) {
+            *to = *b;
+        }
+        g.blend.IndependentBlendEnable = independent.into();
+        g.integer_targets_unblended();
+        g.implied_alpha_blended();
+        g
+    }
+
+    /// Blending into an R9G9B9E5 target that the host holds in RGBA16F
+    /// (stored alpha 0) gives what blending into a target without alpha
+    /// gives (R11G11B10, destination alpha 1): for DEST_ALPHA,
+    /// INV_DEST_ALPHA and SRC_ALPHA_SAT.
+    #[test]
+    fn warp_blend_into_an_rgb9e5_stand_in_takes_destination_alpha_one() {
+        let Some(mut warp) = Warp::new() else {
+            return;
+        };
+        let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let dest = [0.25f32, 0.5, 0.75, 0.0];
+        let ps = constant_ps(["1.0", "0.5", "0.25", "0.5"]);
+        let cases = [
+            ("color * DEST_ALPHA", blend(D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_ONE, D3D12_BLEND_ZERO)),
+            ("dest * INV_DEST_ALPHA", blend(D3D12_BLEND_ZERO, D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_ZERO)),
+            ("color * SRC_ALPHA_SAT + dest", blend(D3D12_BLEND_SRC_ALPHA_SAT, D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO)),
+            ("color * SRC_ALPHA + dest * INV_SRC_ALPHA", blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_ZERO)),
+        ];
+        let mut wrong = Vec::new();
+        for (name, desc) in cases {
+            let g = state_with_targets(&[67], &[desc], false);
+            let host = g.targets.RTFormats[0];
+            assert_eq!(host, DXGI_FORMAT_R16G16B16A16_FLOAT, "the default stand-in");
+            let stand_in = warp.texture(&tex_desc(host, 4, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), rt, None);
+            warp.clear(&stand_in, host, dest);
+            warp.draw(&ps, &stand_in, host, g.blend.RenderTarget[0]);
+            let h: Vec<u16> = warp.read(&stand_in, 0, rt).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let got = [f16_to_f32(h[0]), f16_to_f32(h[1]), f16_to_f32(h[2])];
+            let reference = warp.texture(&tex_desc(DXGI_FORMAT_R11G11B10_FLOAT, 4, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), rt, None);
+            warp.clear(&reference, DXGI_FORMAT_R11G11B10_FLOAT, dest);
+            warp.draw(&ps, &reference, DXGI_FORMAT_R11G11B10_FLOAT, desc);
+            let word = u32::from_le_bytes(warp.read(&reference, 0, rt)[..4].try_into().unwrap());
+            let want = victory_formats::packed_float::decode_r11g11b10(word);
+            eprintln!("stand-in blend {name}: stand-in {got:?}, target without alpha {want:?}");
+            if got != want {
+                wrong.push((name, got, want));
+            }
+        }
+        assert!(wrong.is_empty(), "blends into the stand-in that differ: {wrong:?}");
+    }
+
+    /// Only the stand-in's slot changes: with one blend for all targets,
+    /// a second target with alpha keeps DEST_ALPHA.
+    #[test]
+    fn only_targets_with_implied_alpha_change_their_blend() {
+        let desc = blend(D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ZERO);
+        let g = state_with_targets(&[67, 28], &[desc], false);
+        let [a, b] = [g.blend.RenderTarget[0], g.blend.RenderTarget[1]];
+        assert!(g.blend.IndependentBlendEnable.as_bool() || (a.SrcBlend == desc.SrcBlend));
+        assert_eq!((a.SrcBlend, a.DestBlend, a.SrcBlendAlpha), (D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_ONE), "the stand-in's");
+        assert_eq!((b.SrcBlend, b.DestBlend, b.SrcBlendAlpha), (desc.SrcBlend, desc.DestBlend, desc.SrcBlendAlpha), "RGBA8 keeps its alpha");
+        // A target in a format of the title's own keeps everything.
+        let g = state_with_targets(&[10], &[desc], false);
+        assert_eq!(g.blend.RenderTarget[0].SrcBlend, D3D12_BLEND_DEST_ALPHA);
     }
 }

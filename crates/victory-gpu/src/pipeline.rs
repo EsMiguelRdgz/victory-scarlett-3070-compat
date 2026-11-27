@@ -791,6 +791,8 @@ pub(crate) extern "system" fn create_stream(
     }
     #[cfg(windows)]
     graphics.integer_targets_unblended();
+    #[cfg(windows)]
+    graphics.implied_alpha_blended();
     hand_out(
         shaders,
         #[cfg(windows)]
