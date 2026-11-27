@@ -169,6 +169,14 @@ fn build(
 pub(super) fn build_compute_shader(
     native: &NativeProgram,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
+    build_compute_shader_timed(native, |_| {})
+}
+
+pub(super) fn build_compute_shader_timed(
+    native: &NativeProgram,
+    record: impl FnOnce(u128),
+) -> Result<(HostShader, resource::Resources), ShaderError> {
+    let start = std::time::Instant::now();
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -196,6 +204,7 @@ pub(super) fn build_compute_shader(
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: Vec::new(),
     };
+    record(start.elapsed().as_micros());
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
