@@ -32,10 +32,20 @@ $tests = [Collections.Generic.List[object]]::new()
 $suite = $null
 $current = $null
 $pending = $null
+# Cargo announces binaries on stderr; libtest writes the harnesses sequentially on stdout.
+# The streams can interleave across a harness boundary. Pair them by order within each stream.
 foreach ($line in Get-Content $log) {
     if ($line -match '^\s*Running (?:unittests\s+|tests[\\/]).+ \((.+)\)$') {
         $suite = [pscustomobject]@{ binary = Split-Path -Leaf $Matches[1]; complete = $false }
         $suites.Add($suite)
+    }
+}
+$index = 0
+$suite = $null
+foreach ($line in Get-Content $log) {
+    if ($null -eq $suite -and $line -match '^running \d+ tests?$') {
+        if ($index -ge $suites.Count) { throw 'Unattributed test harness' }
+        $suite = $suites[$index++]
         $rows = @{}
         $current = $null
         $pending = $null
@@ -69,6 +79,7 @@ foreach ($line in Get-Content $log) {
             $failed -eq @($rows.Values | Where-Object status -eq 'failed').Count -and
             $ignored -eq @($rows.Values | Where-Object status -eq 'ignored').Count
         $current = $null
+        $suite = $null
     }
 }
 
