@@ -4225,6 +4225,87 @@ fn casts_typed(texture: &ID3D12Resource) -> bool {
     })
 }
 
+/// The shader view of `texture` (a host copy of a title texture made in
+/// `title`) as `desc` describes it (`None`: the whole texture), but with
+/// alpha read as 1 where the host copy is a stand-in with alpha for a
+/// format without ([`crate::resource::alpha_implied`]): every component
+/// the view takes from alpha takes the constant 1 instead
+/// ([`alpha_reads_one`]), whatever the stand-in's alpha holds.
+fn alpha_implied_view(
+    title: u32,
+    texture: &ID3D12Resource,
+    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    // SAFETY: a live resource.
+    let own = unsafe { texture.GetDesc() };
+    if !crate::resource::alpha_implied(title, own.Format.0 as u32) {
+        return desc;
+    }
+    let mut view = desc.unwrap_or_else(|| whole_view(&own));
+    view.Shader4ComponentMapping = alpha_reads_one(view.Shader4ComponentMapping);
+    Some(view)
+}
+
+/// A component mapping with every component taken from alpha (3) taken
+/// as the constant 1 (`D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1`).
+fn alpha_reads_one(mapping: u32) -> u32 {
+    const FROM_ALPHA: u32 = 3;
+    const ONE: u32 = 5;
+    const ALWAYS_SET: u32 = 1 << 12;
+    (0..4).fold(ALWAYS_SET, |m, c| {
+        let from = (mapping >> (3 * c)) & 7;
+        m | (if from == FROM_ALPHA { ONE } else { from }) << (3 * c)
+    })
+}
+
+/// The view D3D12 makes of `desc`'s whole texture when given no
+/// description: its format, every mip and slice, the default mapping.
+fn whole_view(desc: &D3D12_RESOURCE_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let slices = u32::from(desc.DepthOrArraySize);
+    let (dimension, anonymous) = match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D if slices > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: slices, ..Default::default() },
+            },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => (
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: u32::MAX, ..Default::default() } },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => (
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: u32::MAX, ..Default::default() } },
+        ),
+        _ if desc.SampleDesc.Count > 1 && slices > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: 0, ArraySize: slices },
+            },
+        ),
+        _ if desc.SampleDesc.Count > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE2DMS,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DMS: D3D12_TEX2DMS_SRV::default() },
+        ),
+        _ if slices > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: slices, ..Default::default() },
+            },
+        ),
+        _ => (
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: u32::MAX, ..Default::default() } },
+        ),
+    };
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: desc.Format,
+        ViewDimension: dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: anonymous,
+    }
+}
+
 /// The title's unordered access view of a depth texture, as a view of the
 /// texture's colour twin `twin` ([`crate::resource::Twin`]): the same mip
 /// and slices, in the colour format of the twin's family for a depth or
@@ -4372,6 +4453,11 @@ fn make_twinned(
                 let mut desc = desc.as_ref().map(srv_desc);
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
+                }
+                // A stand-in with alpha for a format without (R9G9B9E5 in
+                // RGBA16F): its alpha reads 1, as the title's format's.
+                if let Some(title) = crate::resource::title_format(resource) {
+                    desc = alpha_implied_view(crate::resource::pc_format(title), texture, desc);
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
                 // level is shown from the first level that is the title's
@@ -6316,5 +6402,64 @@ mod format_view_tests {
             .fold(0f32, f32::max);
         eprintln!("cast view: sRGB view of a UNORM ramp, worst difference from the sRGB curve {worst:e}");
         assert!(worst < 1e-3, "the sRGB view decodes: worst {worst}");
+    }
+
+    /// An R9G9B9E5 texture the host holds in RGBA16F (the stand-in) reads
+    /// alpha 1 through the title's views, as R9G9B9E5 itself does, also
+    /// where the stand-in's alpha holds something else and where the
+    /// title's mapping takes another component from alpha; colour reads
+    /// what was written.
+    #[test]
+    fn warp_views_of_an_rgb9e5_stand_in_read_alpha_one() {
+        let Some(mut warp) = Warp::new() else {
+            return;
+        };
+        let (w, h) = (8u32, 8u32);
+        let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let stand_in = warp.texture(
+            &tex_desc(DXGI_FORMAT_R16G16B16A16_FLOAT, w.into(), h, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            rt,
+            None,
+        );
+        // The title wrote alpha it does not keep: 0.25 is in the stand-in.
+        warp.clear(&stand_in, DXGI_FORMAT_R16G16B16A16_FLOAT, [0.5, 0.25, 2.0, 0.25]);
+        warp.barrier(&stand_in, rt, SR);
+        // The reference: R9G9B9E5 itself.
+        let native = warp.texture(
+            &tex_desc(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, w.into(), h, D3D12_RESOURCE_FLAG_NONE),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+        );
+        warp.barrier(&native, D3D12_RESOURCE_STATE_COMMON, SR);
+        let word = victory_formats::packed_float::encode_rgb9e5([0.5, 0.25, 2.0]).to_le_bytes();
+        warp.upload(&native, 0, &word.repeat((w * h) as usize), SR);
+        let a_into_r = 3 | 1 << 3 | 2 << 6 | 3 << 9 | 1 << 12;
+        let mut wrong = Vec::new();
+        // (mapping, whether the title described the view)
+        for (mapping, described) in [(IDENTITY, true), (a_into_r, true), (IDENTITY, false)] {
+            let desc = described.then(|| srv_2d(DXGI_FORMAT_R16G16B16A16_FLOAT, mapping));
+            let view = alpha_implied_view(67, &stand_in, desc)
+                .unwrap_or_else(|| srv_2d(DXGI_FORMAT_R16G16B16A16_FLOAT, IDENTITY));
+            let got = warp.load_texels(&stand_in, view, w, h)[0];
+            let want = warp.load_texels(&native, srv_2d(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, mapping), w, h)[0];
+            eprintln!("rgb9e5 stand-in view: mapping {mapping:#x} described {described}: stand-in reads {got:?}, R9G9B9E5 {want:?}");
+            if got != want {
+                wrong.push((mapping, described, got, want));
+            }
+        }
+        assert!(wrong.is_empty(), "stand-in views that do not read as R9G9B9E5: {wrong:?}");
+        // A texture of the title's own in RGBA16F keeps its alpha.
+        let plain = srv_2d(DXGI_FORMAT_R16G16B16A16_FLOAT, IDENTITY);
+        let kept = alpha_implied_view(10, &stand_in, Some(plain)).unwrap();
+        assert_eq!(kept.Shader4ComponentMapping, IDENTITY);
+    }
+
+    #[test]
+    fn alpha_reads_one_replaces_only_components_from_alpha() {
+        assert_eq!(alpha_reads_one(IDENTITY), 1 << 3 | 2 << 6 | 5 << 9 | 1 << 12);
+        let rrra = 3 << 9 | 1 << 12;
+        assert_eq!(alpha_reads_one(rrra), 5 << 9 | 1 << 12);
+        let constants = 4 | 5 << 3 | 4 << 6 | 5 << 9 | 1 << 12;
+        assert_eq!(alpha_reads_one(constants), constants);
     }
 }

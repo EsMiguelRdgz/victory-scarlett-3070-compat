@@ -341,6 +341,13 @@ pub(crate) fn stands_in(this: This) -> bool {
             .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
 }
 
+/// The format the title made texture `this` in (the console's own
+/// numbering); `None` for no resource.
+#[cfg(windows)]
+pub(crate) fn title_format(this: This) -> Option<u32> {
+    (!this.is_null()).then(|| resource(this).desc.format)
+}
+
 /// Depth textures the title also asks unordered access for (the console
 /// allows both; the host copy loses the unordered access): how many were
 /// made, and how often such a texture was bound as the depth target,
@@ -685,6 +692,26 @@ pub(crate) fn cast_allowed(view: u32, own: u32) -> bool {
     family(view) == family(own)
         && (a == Float) == (b == Float)
         && !matches!((a, b), (Unorm, Snorm) | (Snorm, Unorm))
+}
+
+/// Colour formats that store alpha.
+pub(crate) fn stores_alpha(format: u32) -> bool {
+    matches!(format, 1..=4 | 9..=14 | 23..=25 | 27..=32 | 65 | 70..=78 | 86 | 87 | 89..=91 | 97..=99 | 115)
+}
+
+/// Colour formats that store no alpha (it reads as 1, and blending takes
+/// destination alpha as 1).
+pub(crate) fn lacks_alpha(format: u32) -> bool {
+    matches!(format, 5..=8 | 15..=18 | 26 | 33..=38 | 41..=43 | 48..=52 | 54 | 56..=64 | 67..=69 | 79..=85 | 88 | 92..=96)
+}
+
+/// Whether a texture the title makes in `title` and the host holds in
+/// `host` (a stand-in, [`target_format`]) has alpha the title's has not:
+/// R9G9B9E5 in R16G16B16A16_FLOAT. Shaders must read its alpha as 1 and
+/// blending must take its destination alpha as 1, as for the title's
+/// format, whatever the stand-in's alpha holds.
+pub(crate) fn alpha_implied(title: u32, host: u32) -> bool {
+    lacks_alpha(title) && stores_alpha(host)
 }
 
 /// sRGB formats and their linear twins.
@@ -4349,6 +4376,17 @@ mod tests {
         for (a, b) in [(41, 42), (10, 11), (54, 56), (28, 31), (13, 11), (28, 87), (28, 27), (40, 41), (45, 46)] {
             assert!(!cast_allowed(a, b), "{a} with {b}");
         }
+    }
+
+    #[test]
+    fn a_format_stores_alpha_or_lacks_it_never_both() {
+        for f in 0..200 {
+            assert!(!(stores_alpha(f) && lacks_alpha(f)), "format {f}");
+        }
+        assert!(alpha_implied(67, 10));
+        assert!(!alpha_implied(67, 26), "R11G11B10 has no alpha either");
+        assert!(!alpha_implied(86, 28), "B5G5R5A1 has alpha");
+        assert!(!alpha_implied(10, 10));
     }
 
     #[test]
