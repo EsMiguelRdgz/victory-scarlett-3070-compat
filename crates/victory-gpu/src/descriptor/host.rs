@@ -5645,7 +5645,19 @@ mod tests {
             // SAFETY: a live buffer.
             unsafe { made.GetDesc() }.Width
         };
-        for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
+        // Choose an offset inside `memory` that is deterministically neither
+        // 16-byte aligned nor 456-byte aligned relative to its shadow copy's
+        // base (a 4096-byte aligned `start` has a 1-in-57 chance of having
+        // `(start + 8 - shadow_base) % 456 == 0`, which is element-aligned).
+        let shadow_base = crate::shadow::find(start, 4096).expect("shadow window").span().0;
+        let off_structured = [8u64, 24u64]
+            .into_iter()
+            .find(|&o| {
+                let rel = (start + o) - shadow_base;
+                !rel.is_multiple_of(16) && !rel.is_multiple_of(456)
+            })
+            .expect("8 and 24 cannot both be multiples of 456");
+        for (off, raw, len) in [(8, true, 128u64), (off_structured, false, 4 * 456)] {
             let v = view(start + off, raw);
             assert_eq!(width(&v), len.next_multiple_of(256));
             let (copy, address, bytes) = buffer_copy(&v).unwrap();
