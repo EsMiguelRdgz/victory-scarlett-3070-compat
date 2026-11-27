@@ -734,6 +734,10 @@ const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
 };
 
 /// One subresource's upload footprint (offset 0), row count and unpadded row size.
+/// [`NO_FOOTPRINT`], for tests that compare footprints.
+#[cfg(test)]
+pub(crate) const NO_FOOTPRINT_FOR_TESTS: PlacedFootprint = NO_FOOTPRINT;
+
 fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32, u64)> {
     const PITCH: u64 = 256;
     if desc.dimension == BUFFER {

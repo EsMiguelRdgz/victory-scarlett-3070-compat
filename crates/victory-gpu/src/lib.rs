@@ -47,6 +47,8 @@ pub mod hlehooks; // (fox port A) runtime notes with no fox GPU function yet (ti
 mod book;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod holders; // (fox F) VICTORY_HOLDERS: which buffer of ours lies where in the PC's memory
+#[cfg(all(windows, test))]
+mod fixture;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
