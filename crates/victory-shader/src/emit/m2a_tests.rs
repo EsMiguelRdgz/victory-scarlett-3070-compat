@@ -668,3 +668,136 @@ fn v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa() {
         );
     }
 }
+
+/// F-06b: `v_pk_*_f16` (`packed16`) and `v_fma_mixlo/hi_f16` must honor
+/// `VICTORY_F16_NEAREST` (`f16_nearest_on()`) just like `valu16_op` so
+/// 16-bit float results round to nearest-even regardless of host `f32tof16`.
+#[test]
+fn packed_and_mix_f16_honor_f16_nearest() {
+    // 0x3C03 (1 + 3*2^-10) + 0x4000 (2.0) = 3 + 1.5*2^-9 -> exact tie, rounds to even 0x4202.
+    let mut words = Vec::new();
+    words.push(s_mov_b32(3, 0x80)); // s3 = 0
+    words.extend([0xF408_0301, 0xFA00_0000]); // s_load_dwordx4 s[12:15], s[2:3], 0 (RawUav)
+    // Load inputs from root constants s0, s1 so optimizer cannot constant-fold the f16 ops.
+    words.push(v_mov_b32(1, 0)); // v1 = s0 (0x3C03_3C03 for pk_add)
+    words.push(v_mov_b32(2, 1)); // v2 = s1 (0x4000_4000 for pk_add)
+    // VOP3P v_pk_add_f16 (op 0x0F) v0, v1, v2 with opsel_hi = 0b11
+    words.extend([
+        (0x33u32 << 26) | (0x0Fu32 << 16),
+        (0b11u32 << 27) | (256 + 1) | ((256 + 2) << 9),
+    ]);
+    words.extend(buffer_store_dword(0, 12, 0));
+
+    // v_fma_mixlo_f16 v4, v5 (1.0f32), v6 (1.0029296875f32), v7 (2.0f32)
+    // Pass 1.0029296875f32 in s4 (root constant 2) so it is runtime-valued.
+    words.extend(v_mov_b32_lit(4, 0));
+    words.extend(v_mov_b32_lit(5, 1.0f32.to_bits()));
+    words.push(v_mov_b32(6, 4)); // v6 = s4
+    words.extend(v_mov_b32_lit(7, 2.0f32.to_bits()));
+    // VOP3P v_fma_mixlo_f16 (op 0x21) v4, v5, v6, v7 (all f32 sources: opsel_hi = 0)
+    words.extend([
+        (0x33u32 << 26) | (0x21u32 << 16) | 4,
+        (256 + 5) | ((256 + 6) << 9) | ((256 + 7) << 18),
+    ]);
+    words.extend(buffer_store_dword(4, 12, 4));
+    words.push(S_ENDPGM);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            },
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 1,
+                user_data: 4,
+                slot: 2,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 2,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_pk_add_f16"));
+    assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_fma_mixlo_f16"));
+
+    let lower_with = |nearest: bool| {
+        let was = super::lower::TEST_F16_NEAREST.replace(Some(nearest));
+        let res = build_compute_shader(&native);
+        super::lower::TEST_F16_NEAREST.set(was);
+        let (shader, _) = res.expect("lower");
+        let facts = super::bitcode::take_last_ir_facts();
+        validate_dxil(&shader.dxil);
+        (shader, facts)
+    };
+
+    let (_, facts_off) = lower_with(false);
+    let (shader_on, facts_on) = lower_with(true);
+    // With VICTORY_F16_NEAREST=1, all 3 f16 results (2 lanes of v_pk_add_f16 +
+    // 1 half of v_fma_mixlo_f16) emit f16_nearest's rounding selects.
+    assert!(
+        facts_on.select_count >= facts_off.select_count + 6,
+        "v_pk_add_f16 and v_fma_mixlo_f16 must emit f16_nearest when VICTORY_F16_NEAREST=1 \
+         (select_count off={}, on={})",
+        facts_off.select_count,
+        facts_on.select_count
+    );
+
+    let host = Host::new(true).expect("WARP SM 6.6 device");
+    let (root, pso) = host.compute_pipeline(&shader_on).expect("compute pipeline");
+    let mut ud = vec![0u32; shader_on.user_data_dwords().max(1) as usize];
+    for u in &shader_on.user_data {
+        match (u.slot, u.dword) {
+            (0, 0) => ud[u.index as usize] = 0x3C03_3C03,
+            (0, 1) => ud[u.index as usize] = 0x4000_4000,
+            (2, 0) => ud[u.index as usize] = (1.0f32 + 3.0 / 1024.0).to_bits(),
+            _ => {}
+        }
+    }
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(2)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    assert_eq!(out[0][0], 0x4202_4202, "v_pk_add_f16: got {:#010x}", out[0][0]);
+    assert_eq!(out[0][1] & 0xFFFF, 0x4202, "v_fma_mixlo_f16: got {:#06x}", out[0][1] & 0xFFFF);
+}
