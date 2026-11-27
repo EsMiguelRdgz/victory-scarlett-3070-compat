@@ -1835,18 +1835,18 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             if views.len() < 8 {
-                formats[views.len()] = bound_format(texture, record.desc().map(|d| d.Format));
+                formats[views.len()] = bound_format(&texture, record.desc().map(|d| d.Format));
             }
-            views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
+            views.push((Some(texture), record.desc()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
-            formats[8] = bound_format(texture, record.depth_desc().map(|d| d.Format));
+            self.depth_state = depth_state(&texture, record.depth_desc().as_ref());
+            formats[8] = bound_format(&texture, record.depth_desc().map(|d| d.Format));
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -1863,8 +1863,8 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref())).collect();
+        let dsv = dsv.map(|(texture, record)| host.dsv(&texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -3257,7 +3257,7 @@ impl State {
                     if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
                         let resource = resource as This;
                         let texture = crate::resource::host_resource(resource);
-                        let title_fills = texture.is_some_and(crate::texture::title_written);
+                        let title_fills = texture.as_ref().is_some_and(crate::texture::title_written);
                         let first = match (&placed, &view) {
                             (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
                             _ => 0,
@@ -3947,7 +3947,7 @@ impl State {
                 served = false;
                 break;
             }
-            let title_fills = texture.is_some_and(crate::texture::title_written);
+            let title_fills = texture.as_ref().is_some_and(crate::texture::title_written);
             if !title_fills {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
@@ -3976,7 +3976,7 @@ impl State {
                         let _ = host.mirror(index, handle, true);
                     }
                     // Its bytes are in, or on the way there in a list before.
-                    if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                    if late && texture.as_ref().is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                         if let Some(handle) = heap.handle(index) {
                             host.texture_slot_show_after(list, index, handle);
                         }
@@ -3997,7 +3997,7 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if late && !tabled && texture.as_ref().is_some_and(crate::pool::fresh) {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None

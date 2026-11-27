@@ -2370,7 +2370,7 @@ impl HostHeap {
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
+            && crate::resource::host_resource(resource as crate::object::This).as_ref().is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
             return self.texture_slot_show_after(list, index, handle);
@@ -4534,12 +4534,16 @@ fn make_twinned(
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+                .and_then(|twin| {
+                    let view = twin_uav(&twin, desc.as_ref())?;
+                    Some((twin, view))
+                })
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
                     let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                    let view = twin_uav(&twin, desc.as_ref())?;
+                    Some((twin, view))
                 });
             let texture = match twin {
                 Some((twin, view)) => {
@@ -4548,19 +4552,19 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(&texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(
-                    texture,
+                    &texture,
                     None::<&ID3D12Resource>,
                     desc.as_ref().map(std::ptr::from_ref),
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some(Some(texture))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.

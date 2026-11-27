@@ -1055,9 +1055,9 @@ extern "system" fn present(
                 })
             });
         show_planes(
-            texture,
+            &texture,
             state,
-            overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
+            overlay.as_ref().map(|(_, tex, st)| (tex, *st)),
             Shown { frame, resource: resource as usize },
         );
         crate::resource::host_transition(resource, state);

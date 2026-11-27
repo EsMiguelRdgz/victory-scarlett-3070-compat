@@ -431,33 +431,28 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 
 /// The twin's texture, for the unordered access views of `this`.
 #[cfg(windows)]
-pub(crate) fn twin_resource<'a>(
+pub(crate) fn twin_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (_, twin) = hosted(this, true)?;
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    twin.map(|t| t.colour.texture.clone())
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
 #[cfg(windows)]
-pub(crate) fn twin_plane_resource<'a>(
+pub(crate) fn twin_plane_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    twin.plane.as_ref().map(|p| p.texture.clone())
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -3399,19 +3394,14 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
 #[cfg(windows)]
-pub(crate) fn host_resource<'a>(
+pub(crate) fn host_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted(this, true)?;
-    // SAFETY: the resource holds the host copy until the title releases it
-    // (lists and slots that name the texture hold it past that), or until
-    // `let_go_idle` takes it: only from a texture the title fills, that no
-    // list and no slot holds and that nothing asked for in seconds (the
-    // asking just made is noted under the same lock).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some(host.texture.clone())
 }
 
 /// Whether `this` is a valid title resource created by this runtime.
@@ -4304,6 +4294,43 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 };
 
 #[cfg(test)]
+pub(crate) fn test_uav_texture() -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let desc = ResourceDesc {
+        dimension: 3, // TEXTURE2D
+        alignment: 0,
+        width: 4,
+        height: 4,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28, // R8G8B8A8_UNORM
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 4, // ALLOW_UNORDERED_ACCESS
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, S_OK);
+    out
+}
+
+#[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
     let heap = HeapProperties {
         kind: 1,
@@ -4847,7 +4874,7 @@ mod tests {
         // SAFETY: an open list, live resources, locations in the host layout.
         unsafe {
             back.list.ResourceBarrier(&[crate::host::transition(
-                host_image,
+                &host_image,
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
@@ -5014,21 +5041,21 @@ mod tests {
         unsafe {
             let l = &list.list;
             // The pattern into the twin, the twin into the depth texture.
-            l.ResourceBarrier(&[moved(twin, written, dest), moved(host_depth, tested, dest)]);
-            l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 0), None);
-            l.ResourceBarrier(&[moved(twin, dest, source)]);
-            l.CopyResource(host_depth, twin);
+            l.ResourceBarrier(&[moved(&twin, written, dest), moved(&host_depth, tested, dest)]);
+            l.CopyTextureRegion(&whole(&twin), 0, 0, 0, &rows(&upload, 0), None);
+            l.ResourceBarrier(&[moved(&twin, dest, source)]);
+            l.CopyResource(&host_depth, &twin);
             // Zeros over the twin, then the depth texture back into it.
-            l.ResourceBarrier(&[moved(twin, source, dest)]);
-            l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 1024), None);
-            l.ResourceBarrier(&[moved(host_depth, dest, source)]);
-            l.CopyResource(twin, host_depth);
+            l.ResourceBarrier(&[moved(&twin, source, dest)]);
+            l.CopyTextureRegion(&whole(&twin), 0, 0, 0, &rows(&upload, 1024), None);
+            l.ResourceBarrier(&[moved(&host_depth, dest, source)]);
+            l.CopyResource(&twin, &host_depth);
             // The twin read back; both textures to the states they had.
-            l.ResourceBarrier(&[moved(twin, dest, source)]);
-            l.CopyTextureRegion(&rows(&readback, 0), 0, 0, 0, &whole(twin), None);
+            l.ResourceBarrier(&[moved(&twin, dest, source)]);
+            l.CopyTextureRegion(&rows(&readback, 0), 0, 0, 0, &whole(&twin), None);
             l.ResourceBarrier(&[
-                moved(twin, source, written),
-                moved(host_depth, source, tested),
+                moved(&twin, source, written),
+                moved(&host_depth, source, tested),
             ]);
         }
         list.close();
@@ -5190,9 +5217,9 @@ mod tests {
         // SAFETY: an open list and live resources.
         unsafe {
             let l = &fill.list;
-            l.ResourceBarrier(&[moved(twin, written, dest)]);
-            l.CopyTextureRegion(&whole(twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
-            l.ResourceBarrier(&[moved(twin, dest, written)]);
+            l.ResourceBarrier(&[moved(&twin, written, dest)]);
+            l.CopyTextureRegion(&whole(&twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
+            l.ResourceBarrier(&[moved(&twin, dest, written)]);
         }
         fill.close();
         host.execute(&[&fill]);
@@ -5212,10 +5239,10 @@ mod tests {
         // SAFETY: an open list and live resources; a whole subresource.
         unsafe {
             let l = &back.list;
-            l.ResourceBarrier(&[moved(host_depth, state, source)]);
-            let (to, from) = (rows(&readback, plane), whole(host_depth, 1));
+            l.ResourceBarrier(&[moved(&host_depth, state, source)]);
+            let (to, from) = (rows(&readback, plane), whole(&host_depth, 1));
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            l.ResourceBarrier(&[moved(host_depth, source, state)]);
+            l.ResourceBarrier(&[moved(&host_depth, source, state)]);
         }
         back.close();
         host.execute(&[&back]);
@@ -5417,9 +5444,9 @@ mod tests {
         // SAFETY: an open list and live resources.
         unsafe {
             let l = &fill.list;
-            l.ResourceBarrier(&[moved(plane, written, dest)]);
-            l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
-            l.ResourceBarrier(&[moved(plane, dest, written)]);
+            l.ResourceBarrier(&[moved(&plane, written, dest)]);
+            l.CopyTextureRegion(&whole(&plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
+            l.ResourceBarrier(&[moved(&plane, dest, written)]);
         }
         fill.close();
         host.execute(&[&fill]);
@@ -5495,7 +5522,7 @@ float4 lit() : SV_Target { return 1.0; }
         let state = D3D12_RESOURCE_STATES(state as i32);
         let colour = host.rtv(Some(&target), None);
         let depth_view = host.dsv(
-            host_depth,
+            &host_depth,
             Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format: DXGI_FORMAT(45),
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
@@ -5507,7 +5534,7 @@ float4 lit() : SV_Target { return 1.0; }
         unsafe {
             let l = &back.list;
             if state != tested {
-                l.ResourceBarrier(&[moved(host_depth, state, tested)]);
+                l.ResourceBarrier(&[moved(&host_depth, state, tested)]);
             }
             l.ClearRenderTargetView(colour, &[0.0; 4], None);
             l.SetGraphicsRootSignature(&signature);
