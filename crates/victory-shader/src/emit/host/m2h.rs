@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LUID, WAIT_OBJECT_0};
@@ -21,6 +21,120 @@ const CASE: Duration = Duration::from_secs(60);
 const SESSION: Duration = Duration::from_secs(600);
 const FENCE: Duration = Duration::from_secs(5);
 
+const PREFLIGHT: &str = include_str!("../../../../../tools/m2h-preflight.ps1");
+const INTEGRITY: &str = include_str!("../../../../../tools/m2h-integrity.ps1");
+
+fn validator_path() -> &'static std::path::Path {
+    static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        crate::emit::validator::Validator::default_path().expect("unavailable: DXIL validator")
+    })
+}
+
+fn observer(script: &str, physical: bool, stage: &str) -> Result<std::process::Child, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let shell =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    // Supply the body as data on stdin so the Windows command-line parser cannot reinterpret it.
+    let mut child = Command::new(&shell)
+        .env("PSModulePath", shell.parent().unwrap().join("Modules"))
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& ([scriptblock]::Create([Console]::In.ReadToEnd()))",
+        ])
+        .env("M2H_WORKER_PID", std::process::id().to_string())
+        .env("M2H_CHECK_PHYSICAL", if physical { "1" } else { "0" })
+        .env("M2H_CHECK_STAGE", stage)
+        .env("M2H_VALIDATOR_PATH", validator_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(child)
+}
+
+fn observe(script: &str, physical: bool, stage: &str) -> Result<(), String> {
+    let child = observer(script, physical, stage)?;
+    let result = child.wait_with_output().map_err(|e| e.to_string())?;
+    eprint!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let marker = match stage {
+        "receipt" => "WARP_RECEIPT_VERIFIED",
+        "preflight" => "PREFLIGHT_PASS",
+        _ => "M2H_MODULES ",
+    };
+    if !result.status.success()
+        || !String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .any(|l| l.starts_with(marker))
+    {
+        return Err(format!("{stage} observation refused: {}", result.status));
+    }
+    Ok(())
+}
+
+fn start_health_watch() -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = observer(
+        include_str!("../../../../../tools/m2h-event-watch.ps1"),
+        true,
+        "health",
+    )?;
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).map_err(|e| e.to_string())?;
+    if line.trim() != "M2H_HEALTH_READY" {
+        let _ = child.kill();
+        return Err("could not subscribe to hardware and shutdown events".into());
+    }
+    std::thread::spawn(move || {
+        let mut message = String::new();
+        let _ = out.read_to_string(&mut message);
+        let _ = child.wait();
+        fail(&format!(
+            "reopen stability investigation: health observer stopped {message}"
+        ))
+    });
+    Ok(())
+}
+fn suspension_marker() -> Result<std::path::PathBuf, String> {
+    let base =
+        std::env::var_os("LOCALAPPDATA").ok_or("missing local application data directory")?;
+    Ok(std::path::PathBuf::from(base).join("VictoryScarlett.M2H.physical-session-open"))
+}
+// Re-observe when any DLL is loaded or unloaded, before submitting more work.
+fn module_roster() -> Result<Vec<usize>, String> {
+    use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
+    let process = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+    let mut modules = vec![std::ptr::null_mut(); 128];
+    loop {
+        let bytes = (modules.len() * size_of::<usize>()) as u32;
+        let mut needed = 0;
+        if unsafe { EnumProcessModules(process.0, modules.as_mut_ptr(), bytes, &mut needed) } == 0 {
+            return Err("module enumeration failed".into());
+        }
+        let count = needed as usize / size_of::<usize>();
+        if count <= modules.len() {
+            return Ok(modules[..count].iter().map(|h| *h as usize).collect());
+        }
+        modules.resize(count, std::ptr::null_mut());
+    }
+}
 fn headroom() -> Result<u64, String> {
     let mut p = PERFORMANCE_INFORMATION::default();
     let size = size_of_val(&p) as u32;
@@ -56,6 +170,19 @@ fn admit_bytes(total: u64, bytes: u64, usage: u64, budget: u64) -> Result<u64, S
 fn budget_ok(used: u64, budget: u64) -> bool {
     budget > 0 && u128::from(used) * 5 < u128::from(budget) * 4
 }
+fn nonlocal_gate(software: bool, usage: u64, budget: u64, plan: u64) -> Result<(), String> {
+    // WARP can expose no nonlocal segment. A physical session must supply telemetry.
+    if software && usage == 0 && budget == 0 {
+        return Ok(());
+    }
+    if !budget_ok(usage, budget) {
+        return Err("nonlocal usage reaches 80% or no budget".into());
+    }
+    if plan > 0 && (u128::from(usage) + u128::from(plan)) * 10 >= u128::from(budget) * 7 {
+        return Err("nonlocal projected allocation reaches 70%".into());
+    }
+    Ok(())
+}
 fn commit_sample(free: u64, previous_low: &mut bool) -> Result<(), &'static str> {
     if free < 2 * GIB {
         return Err("emergency system commit stop");
@@ -74,13 +201,62 @@ fn require_start(free: u64) -> Result<(), String> {
 }
 fn fail(reason: &str) -> ! {
     eprintln!("M2H_STOP {reason}");
-    std::process::exit(2)
+    // Terminate only this disposable worker; avoid DLL detach on stopped driver threads.
+    unsafe {
+        let _ = windows::Win32::System::Threading::TerminateProcess(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            2,
+        );
+    }
+    std::process::abort()
+}
+fn removed(dev: &ID3D12Device, watch: &Watch, reason: windows::core::Error) -> ! {
+    let last = watch.completed.load(Ordering::Acquire);
+    eprintln!(
+        "M2H_DEVICE_REMOVED hresult={:#010x} last_completed={last}",
+        reason.code().0
+    );
+    match dev.cast::<ID3D12DeviceRemovedExtendedData>() {
+        Ok(dred) => unsafe {
+            match dred.GetAutoBreadcrumbsOutput() {
+                Ok(b) => {
+                    let mut node = b.pHeadAutoBreadcrumbNode;
+                    for index in 0..16 {
+                        if node.is_null() {
+                            break;
+                        }
+                        let b = &*node;
+                        eprintln!(
+                            "DRED breadcrumb_node={index} commands={} completed={:?}",
+                            b.BreadcrumbCount,
+                            b.pLastBreadcrumbValue.as_ref()
+                        );
+                        node = b.pNext;
+                    }
+                    eprintln!("DRED breadcrumbs_available=true");
+                }
+                Err(e) => eprintln!("DRED breadcrumbs unavailable {e}"),
+            }
+            match dred.GetPageFaultAllocationOutput() {
+                Ok(p) => eprintln!(
+                    "DRED page_fault_va={:#x} existing={} freed={}",
+                    p.PageFaultVA,
+                    !p.pHeadExistingAllocationNode.is_null(),
+                    !p.pHeadRecentFreedAllocationNode.is_null()
+                ),
+                Err(e) => eprintln!("DRED page fault unavailable {e}"),
+            }
+        },
+        Err(e) => eprintln!("DRED unavailable {e}"),
+    }
+    fail("device removed")
 }
 struct Watch {
     case: Mutex<Instant>,
     done: AtomicBool,
     stopping: AtomicBool,
     in_flight: Mutex<Option<Instant>>,
+    completed: AtomicU64,
 }
 impl Watch {
     fn start() -> Arc<Self> {
@@ -92,6 +268,7 @@ impl Watch {
             done: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             in_flight: Mutex::new(None),
+            completed: AtomicU64::new(0),
         });
         let w = watch.clone();
         std::thread::spawn(move || {
@@ -133,6 +310,8 @@ impl Watch {
 pub(in crate::emit) struct Session {
     pub(super) queue: ID3D12CommandQueue,
     adapter: IDXGIAdapter3,
+    software: bool,
+    modules: RefCell<Vec<usize>>,
     watch: Arc<Watch>,
     monitor: Option<std::thread::JoinHandle<()>>,
     planned: Cell<u64>,
@@ -159,6 +338,8 @@ impl Session {
         if !budget_ok(v.CurrentUsage, v.Budget) {
             return Err("80% local memory stop or missing budget".into());
         }
+        let n = memory(&self.adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
+        nonlocal_gate(self.software, n.CurrentUsage, n.Budget, 0)?;
         Ok(())
     }
     pub(super) fn admit(&self, bytes: u64) -> Result<(), String> {
@@ -170,6 +351,8 @@ impl Session {
             v.CurrentUsage,
             v.Budget,
         )?);
+        let n = memory(&self.adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
+        nonlocal_gate(self.software, n.CurrentUsage, n.Budget, self.planned.get())?;
         Ok(())
     }
     pub(super) fn submit(
@@ -179,8 +362,16 @@ impl Session {
         t: &Timing,
     ) -> Result<(), String> {
         self.check()?;
+        let roster = module_roster()?;
+        if *self.modules.borrow() != roster {
+            observe(INTEGRITY, !self.software, "modules")?;
+            self.modules.replace(roster);
+            self.check()?;
+        }
         unsafe {
-            dev.GetDeviceRemovedReason().map_err(err)?;
+            if let Err(e) = dev.GetDeviceRemovedReason() {
+                removed(dev, &self.watch, e)
+            }
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
             let cmd = list.cast::<ID3D12CommandList>().map_err(err)?;
             let freq = self.queue.GetTimestampFrequency().map_err(err)?;
@@ -190,17 +381,38 @@ impl Session {
             let event = CreateEventW(None, false, false, None).map_err(err)?;
             let _event_owner = OwnedHandle::from_raw_handle(event.0);
             fence.SetEventOnCompletion(1, event).map_err(err)?;
+            // Fault injection is restricted to the verified software device in its own worker.
+            let injection = if self.software {
+                std::env::var("M2H_WARP_REMOVE").ok()
+            } else {
+                None
+            };
+            let mut blocked = None;
+            if injection.as_deref() == Some("pending") {
+                let device5 = dev.cast::<ID3D12Device5>().map_err(err)?;
+                let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+                self.queue.Wait(&gate, 1).map_err(err)?;
+                blocked = Some((device5, gate));
+            }
             let start = Instant::now();
             *self.watch.in_flight.lock().unwrap() = Some(start);
             self.queue.ExecuteCommandLists(&[Some(cmd)]);
             if let Err(e) = self.queue.Signal(&fence, 1) {
+                if let Err(reason) = dev.GetDeviceRemovedReason() {
+                    removed(dev, &self.watch, reason)
+                }
                 fail(&format!("queue signal {e}"))
+            }
+            if let Some((device5, _gate)) = &blocked {
+                assert_eq!(fence.GetCompletedValue(), 0);
+                eprintln!("M2H_INJECT pending");
+                device5.RemoveDevice();
             }
             let cpu = start.elapsed().as_secs_f64() * 1e6;
             let remaining = FENCE.saturating_sub(start.elapsed()).as_millis() as u32;
             let waited = WaitForSingleObject(event, remaining);
             if let Err(e) = dev.GetDeviceRemovedReason() {
-                fail(&format!("device removed {e}"))
+                removed(dev, &self.watch, e)
             }
             if waited != WAIT_OBJECT_0 {
                 fail(&format!("fence wait failed or timed out: {waited:?}"))
@@ -211,6 +423,15 @@ impl Session {
                 Err(reason) => fail(reason),
             }
             *self.watch.in_flight.lock().unwrap() = None;
+            self.watch.completed.fetch_add(1, Ordering::Release);
+            if injection.as_deref() == Some("between") {
+                eprintln!("M2H_INJECT between");
+                dev.cast::<ID3D12Device5>().map_err(err)?.RemoveDevice();
+                match dev.GetDeviceRemovedReason() {
+                    Err(e) => removed(dev, &self.watch, e),
+                    Ok(()) => fail("RemoveDevice did not remove WARP"),
+                }
+            }
             let wait = start.elapsed().as_secs_f64() * 1e6 - cpu;
             let gpu = t.microseconds(freq)?;
             eprintln!(
@@ -331,6 +552,9 @@ fn open(physical: bool, watch: Arc<Watch>) -> Result<Host, String> {
     };
     let lease = if physical {
         let lock = hardware_gpu::acquire()?;
+        observe(INTEGRITY, true, "receipt")?;
+        start_health_watch()?;
+        observe(PREFLIGHT, true, "preflight")?;
         require_start(headroom()?)?;
         Some(lock)
     } else {
@@ -374,8 +598,29 @@ fn open(physical: bool, watch: Arc<Watch>) -> Result<Host, String> {
         if !budget_ok(local.CurrentUsage, local.Budget) {
             return Err("preflight local budget".into());
         }
+        let n = memory(&a, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
+        nonlocal_gate(software, n.CurrentUsage, n.Budget, BOOKKEEPING)?;
         if physical {
             require_start(headroom()?)?;
+        }
+        if physical {
+            // Persist across process death or power loss. Only full success clears this hold.
+            std::fs::File::create_new(suspension_marker()?)
+                .map_err(|e| {
+                    format!("cannot arm physical session; review any previous stability hold: {e}")
+                })?
+                .sync_all()
+                .map_err(|e| e.to_string())?;
+        }
+        let mut settings: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+        if D3D12GetDebugInterface(&mut settings).is_ok()
+            && let Some(dred) = settings
+        {
+            dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            eprintln!("DRED enabled for this worker");
+        } else {
+            eprintln!("DRED settings unavailable");
         }
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -472,7 +717,7 @@ fn open(physical: bool, watch: Arc<Watch>) -> Result<Host, String> {
         let monitor_thread = std::thread::spawn(move || {
             while !w.done.load(Ordering::Acquire) {
                 if let Err(e) = device_monitor.GetDeviceRemovedReason() {
-                    fail(&format!("device removed {e}"))
+                    removed(&device_monitor, &w, e)
                 }
                 let v =
                     memory(&monitor, DXGI_MEMORY_SEGMENT_GROUP_LOCAL).unwrap_or_else(|e| fail(&e));
@@ -483,6 +728,7 @@ fn open(physical: bool, watch: Arc<Watch>) -> Result<Host, String> {
                     "memory commit_free={free} local={}/{} nonlocal={}/{}",
                     v.CurrentUsage, v.Budget, n.CurrentUsage, n.Budget
                 );
+                nonlocal_gate(software, n.CurrentUsage, n.Budget, 0).unwrap_or_else(|e| fail(&e));
                 if !budget_ok(v.CurrentUsage, v.Budget) {
                     fail("local budget stop")
                 }
@@ -495,6 +741,8 @@ fn open(physical: bool, watch: Arc<Watch>) -> Result<Host, String> {
             session: Some(Session {
                 queue,
                 adapter: a,
+                software,
+                modules: RefCell::new(Vec::new()),
                 watch,
                 monitor: Some(monitor_thread),
                 planned: Cell::new(BOOKKEEPING),
@@ -511,6 +759,7 @@ pub(super) struct CopyCheck {
     width: u32,
     height: u32,
     pitch: usize,
+    defined_channels: usize,
 }
 fn pixel(x: u32, y: u32) -> [u8; 4] {
     [(x ^ y) as u8, (32 + (x + y) % 192) as u8, 64, 17]
@@ -526,7 +775,10 @@ impl CopyCheck {
                 row[..self.width as usize * 4]
                     .chunks_exact(4)
                     .enumerate()
-                    .all(|(x, v)| v == pixel(x as u32, y as u32))
+                    .all(|(x, v)| {
+                        v[..self.defined_channels]
+                            == pixel(x as u32, y as u32)[..self.defined_channels]
+                    })
             });
             self.rb.Unmap(0, None);
             if !ok {
@@ -683,6 +935,7 @@ pub(super) fn copy_ramp(
             width,
             height,
             pitch,
+            defined_channels: if native_alpha { 3 } else { 4 },
         },
     ))
 }
@@ -690,11 +943,11 @@ const ALPHA_TO_RED: u32 = 3 | 1 << 3 | 2 << 6 | 3 << 9 | 1 << 12;
 const FORCE_ONE_RED: u32 = 5 | 1 << 3 | 2 << 6 | 5 << 9 | 1 << 12;
 impl Host {
     pub(in crate::emit) fn translate_fixture(
-        &self,
+        host: Option<&Host>,
         native: &crate::native::NativeProgram,
     ) -> Result<(HostShader, crate::resource::Resources), crate::ShaderError> {
         crate::emit::intersect_tests::build_compute_shader_timed(native, |micros| {
-            if self.session.is_some() {
+            if host.is_some_and(|h| h.session.is_some()) {
                 eprintln!("translation_us={micros}");
             }
         })
@@ -705,12 +958,29 @@ impl Host {
         pso: &ID3D12PipelineState,
         n: usize,
     ) {
+        let refused = self.draw(
+            root,
+            pso,
+            &Draw {
+                roots: Vec::new(),
+                textures: &[],
+                samplers: &[],
+                vertices: &[],
+                stride: 0,
+                size: (1, 1),
+                mesh_groups: 0,
+            },
+        );
+        assert_eq!(
+            refused.unwrap_err(),
+            "draw is outside the bounded compute session"
+        );
         let decode = |v: f64| ((v / 255.0 + 0.055) / 1.055).powf(2.4);
         let half = |h: u16| {
             // All expected samples are positive normal half floats.
             (1.0 + f64::from(h & 1023) / 1024.0) * 2.0f64.powi(i32::from(h >> 10) - 15)
         };
-        for (width, height) in [(64, 64), (512, 512), (1920, 1080)] {
+        for (width, height) in [(68, 65), (516, 513), (1924, 1081)] {
             for (mapping, red) in [
                 (D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, decode(64.)),
                 (ALPHA_TO_RED, 1.),
@@ -740,7 +1010,7 @@ impl Host {
                 assert!(
                     (half(word as u16) - red).abs() < 0.001
                         && (half((word >> 16) as u16)
-                            - decode(f64::from(pixel(width / 2, height / 2)[1])))
+                            - decode(f64::from(pixel(width * 5 / 8, height / 2)[1])))
                         .abs()
                             < 0.001,
                     "{width}x{height} mapping={mapping:#x} readback={word:#x}"
@@ -754,14 +1024,20 @@ impl Host {
 }
 fn run(physical: bool) {
     let watch = Watch::start();
-    let validator =
-        crate::emit::validator::Validator::default_path().expect("unavailable: DXIL validator");
-    eprintln!("validator={validator:?}");
-    crate::emit::validator::Validator::load(Some(&validator))
-        .expect("unavailable: DXIL validator load");
+    use std::os::windows::fs::OpenOptionsExt;
+    let validator = validator_path();
+    // Keep the selected DLL immutable from receipt verification through worker teardown.
+    let _pinned = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(validator)
+        .expect("pin validator");
     let host = open(physical, watch.clone()).unwrap_or_else(|e| fail(&e));
+    eprintln!("validator={validator:?}");
+    crate::emit::validator::Validator::load(Some(validator))
+        .expect("unavailable: DXIL validator load");
     let session = host.session.as_ref().unwrap();
-    let cases: [(&str, fn(&Host)); 7] = [
+    let cases: [(&str, fn(Option<&Host>)); 7] = [
         (
             "scalar_shift_scc",
             fixtures::s_lshl_add_u32_sets_scc_to_unsigned_overflow_case,
@@ -801,7 +1077,7 @@ fn run(physical: bool) {
                 "case={name} phase={} round={round}",
                 if round == 0 { "first" } else { "repeat" }
             );
-            case(&host);
+            case(Some(&host));
             let samples = session.samples.borrow();
             assert!(!samples.is_empty());
             if round == 0 {
@@ -824,14 +1100,20 @@ fn run(physical: bool) {
             ] {
                 values.sort_by(f64::total_cmp);
                 eprintln!(
-                    "case={name} submission_index={index} phase=repeat {metric} n={} median={:.3} p95={:.3}",
+                    "case={name} submission_index={index} phase=repeat {metric} n={} median={:.3} max={:.3}",
                     values.len(),
                     values[(values.len() - 1) / 2],
-                    values[(values.len() * 95).div_ceil(100) - 1]
+                    values[values.len() - 1]
                 );
             }
         }
         eprintln!("M2H_PASS {name}");
+    }
+    observe(INTEGRITY, physical, "final").unwrap_or_else(|e| fail(&e));
+    if physical {
+        drop(host);
+        std::fs::remove_file(suspension_marker().unwrap())
+            .expect("clear successful physical session hold");
     }
 }
 #[test]
@@ -851,6 +1133,11 @@ fn physical_session() {
 }
 #[test]
 fn safety_boundaries() {
+    assert!(nonlocal_gate(true, 0, 0, BOOKKEEPING).is_ok());
+    assert!(nonlocal_gate(false, 0, 0, 0).is_err());
+    assert!(nonlocal_gate(false, 80, 100, 0).is_err());
+    assert!(nonlocal_gate(false, 68, 100, 2).is_err());
+    assert!(nonlocal_gate(false, 68, 100, 1).is_ok());
     let card = Identity {
         luid: 17,
         device: 0x2484,
@@ -963,5 +1250,48 @@ fn physical_gates_deny_before_adapter_access() {
             result.status.success()
                 && String::from_utf8_lossy(&result.stdout).contains("1 passed;")
         );
+    }
+}
+
+#[test]
+fn warp_device_removal_is_reported() {
+    for (phase, last) in [("pending", 0), ("between", 1)] {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "emit::host::m2h::warp_session",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_remove("VICTORY_TEST_HARDWARE_GPU")
+            .env("M2H_WARP_REMOVE", phase)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        eprintln!("{log}");
+        assert_eq!(result.status.code(), Some(2), "{log}");
+        for marker in [
+            "software=true",
+            &format!("M2H_INJECT {phase}"),
+            "M2H_DEVICE_REMOVED hresult=0x",
+            &format!("last_completed={last}"),
+            "DRED",
+            "M2H_STOP device removed",
+        ] {
+            assert!(log.contains(marker), "{marker}: {log}");
+        }
+    }
+}
+
+/// CPU-only tooling probe; no path from this test opens an adapter.
+#[test]
+#[ignore = "takes a recorded WARP receipt and an expected gate result"]
+fn receipt_gate_probe() {
+    let result = observe(INTEGRITY, true, "receipt");
+    match std::env::var("M2H_EXPECT_RECEIPT").as_deref() {
+        Ok("valid") => result.unwrap(),
+        Ok("invalid") => assert!(result.is_err()),
+        _ => panic!("expected valid or invalid"),
     }
 }

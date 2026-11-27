@@ -85,13 +85,15 @@ fn validate_dxil(dxil: &[u8]) {
 /// packing in `self.cur` (the merge block), not in the pre-split block `c`.
 #[test]
 fn sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly() {
-    let Some((_serial, host)) = warp_host() else {
-        return;
-    };
-    sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly_case(&host);
+    let warp = warp_host();
+    sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly_case(
+        warp.as_ref().map(|(_, host)| host),
+    );
 }
 
-pub(super) fn sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly_case(host: &Host) {
+pub(super) fn sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly_case(
+    host: Option<&Host>,
+) {
     let mut words = Vec::new();
     // s0 = root constant selector (0 = point clamp, 1 = linear clamp)
     // s[2:3] = descriptor table (slot 0: 2D SRV, slot 1: RawUav)
@@ -126,10 +128,10 @@ pub(super) fn sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly_case(h
     words[cbranch_idx] = s_cbranch_scc0((else_idx - cbranch_idx - 1) as i16);
     words[branch_idx] = s_branch((merge_idx - branch_idx - 1) as i16);
 
-    // Sample 2x1 texture at u = 0.5, v = 0.5:
+    // Sample 2x1 texture at u = 0.625, v = 0.5:
     //   point  -> texel 1 = (3.0, 4.0) -> f16 (0x4200, 0x4400) -> 0x4400_4200
-    //   linear -> avg(1.0, 3.0) = 2.0, avg(2.0, 4.0) = 3.0 -> f16 (0x4000, 0x4200) -> 0x4200_4000
-    words.extend(v_mov_b32_lit(0, 0.5f32.to_bits()));
+    //   linear -> 75% toward texel 1: (2.5, 3.5) -> 0x4300_4100
+    words.extend(v_mov_b32_lit(0, 0.625f32.to_bits()));
     words.extend(v_mov_b32_lit(1, 0.5f32.to_bits()));
     // MIMG image_sample_lz (op=0x27), dim=1 (2D), dmask=0x3 (RG), d16=1 (bit 31 in word1),
     // vdata=v10, vaddr=v0, srsrc=s[16:23], ssamp=s[24:27].
@@ -198,7 +200,7 @@ pub(super) fn sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly_case(h
         "fixture must decode image_sample_lz with d16=true"
     );
 
-    let (mut shader, _) = host.translate_fixture(&native).expect("lower");
+    let (mut shader, _) = Host::translate_fixture(host, &native).expect("lower");
     assert_eq!(shader.samplers.len(), 2, "must lower both static samplers");
     shader.static_samplers = shader
         .samplers
@@ -208,9 +210,10 @@ pub(super) fn sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly_case(h
         .collect();
     validate_dxil(&shader.dxil);
 
+    let Some(host) = host else { return };
     let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
     let texels = [[1.0f32, 2.0, 0.0, 1.0], [3.0, 4.0, 0.0, 1.0]];
-    for (selector, expected) in [(0u32, 0x4400_4200u32), (1u32, 0x4200_4000u32)] {
+    for (selector, expected) in [(0u32, 0x4400_4200u32), (1u32, 0x4300_4100u32)] {
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
         ud[0] = selector;
         let out = host
@@ -324,13 +327,11 @@ fn buffer_load_lds_is_rejected_not_silently_dropped() {
 ///   SCC  = (temp >= 2^32) ? 1 : 0
 #[test]
 fn s_lshl_add_u32_sets_scc_to_unsigned_overflow() {
-    let Some((_serial, host)) = warp_host() else {
-        return;
-    };
-    s_lshl_add_u32_sets_scc_to_unsigned_overflow_case(&host);
+    let warp = warp_host();
+    s_lshl_add_u32_sets_scc_to_unsigned_overflow_case(warp.as_ref().map(|(_, host)| host));
 }
 
-pub(super) fn s_lshl_add_u32_sets_scc_to_unsigned_overflow_case(host: &Host) {
+pub(super) fn s_lshl_add_u32_sets_scc_to_unsigned_overflow_case(host: Option<&Host>) {
     let cases: &[(u8, u32, u32, u32, u32)] = &[
         // (sop2_op, a, b, expected_lo, expected_scc)
         (0x2E, 0x0000_0001, 0x0000_0001, 0x0000_0003, 0), // non-zero result, no overflow
@@ -388,9 +389,10 @@ pub(super) fn s_lshl_add_u32_sets_scc_to_unsigned_overflow_case(host: &Host) {
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
     };
 
-    let (shader, _) = host.translate_fixture(&native).expect("lower");
+    let (shader, _) = Host::translate_fixture(host, &native).expect("lower");
     validate_dxil(&shader.dxil);
 
+    let Some(host) = host else { return };
     let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
     let out = host
         .dispatch(
@@ -424,13 +426,11 @@ pub(super) fn s_lshl_add_u32_sets_scc_to_unsigned_overflow_case(host: &Host) {
 /// not `result != 0`.
 #[test]
 fn s_min_max_sets_scc_to_comparison_result() {
-    let Some((_serial, host)) = warp_host() else {
-        return;
-    };
-    s_min_max_sets_scc_to_comparison_result_case(&host);
+    let warp = warp_host();
+    s_min_max_sets_scc_to_comparison_result_case(warp.as_ref().map(|(_, host)| host));
 }
 
-pub(super) fn s_min_max_sets_scc_to_comparison_result_case(host: &Host) {
+pub(super) fn s_min_max_sets_scc_to_comparison_result_case(host: Option<&Host>) {
     let cases: &[(u8, u32, u32, u32, u32)] = &[
         // (sop2_op, a, b, expected_res, expected_scc)
         (0x07, 0, 5, 0, 1), // s_min_u32(0, 5): res=0, SCC=1
@@ -489,9 +489,10 @@ pub(super) fn s_min_max_sets_scc_to_comparison_result_case(host: &Host) {
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
     };
 
-    let (shader, _) = host.translate_fixture(&native).expect("lower");
+    let (shader, _) = Host::translate_fixture(host, &native).expect("lower");
     validate_dxil(&shader.dxil);
 
+    let Some(host) = host else { return };
     let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
     let out = host
         .dispatch(
@@ -525,13 +526,11 @@ pub(super) fn s_min_max_sets_scc_to_comparison_result_case(host: &Host) {
 /// under fast-math, turning `FMax(NaN, -32768.0)` into `-32768`).
 #[test]
 fn v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa() {
-    let Some((_serial, host)) = warp_host() else {
-        return;
-    };
-    v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa_case(&host);
+    let warp = warp_host();
+    v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa_case(warp.as_ref().map(|(_, host)| host));
 }
 
-pub(super) fn v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa_case(host: &Host) {
+pub(super) fn v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa_case(host: Option<&Host>) {
     let mut words = Vec::new();
     // s0 = input f16 bits (in low 16 bits); s[2:3] = descriptor table (slot 0: RawUav)
     words.push(s_mov_b32(3, 0x80)); // s3 = 0
@@ -582,7 +581,7 @@ pub(super) fn v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa_case(host: &H
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
     };
 
-    let (shader, _) = host.translate_fixture(&native).expect("lower");
+    let (shader, _) = Host::translate_fixture(host, &native).expect("lower");
     let facts = super::bitcode::take_last_ir_facts();
     validate_dxil(&shader.dxil);
     assert!(
@@ -590,6 +589,7 @@ pub(super) fn v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa_case(host: &H
         "v_cvt_i16_f16 must use integer is_nan_f32 instead of fcmp uno"
     );
 
+    let Some(host) = host else { return };
     let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
     let cases: &[(u32, u32)] = &[
         (0x7E00, 0x0000), // +qNaN -> 0
@@ -630,13 +630,11 @@ pub(super) fn v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa_case(host: &H
 /// 16-bit float results round to nearest-even regardless of host `f32tof16`.
 #[test]
 fn packed_and_mix_f16_honor_f16_nearest() {
-    let Some((_serial, host)) = warp_host() else {
-        return;
-    };
-    packed_and_mix_f16_honor_f16_nearest_case(&host);
+    let warp = warp_host();
+    packed_and_mix_f16_honor_f16_nearest_case(warp.as_ref().map(|(_, host)| host));
 }
 
-pub(super) fn packed_and_mix_f16_honor_f16_nearest_case(host: &Host) {
+pub(super) fn packed_and_mix_f16_honor_f16_nearest_case(host: Option<&Host>) {
     // 0x3C03 (1 + 3*2^-10) + 0x4000 (2.0) = 3 + 1.5*2^-9 -> exact tie, rounds to even 0x4202.
     let mut words = Vec::new();
     words.push(s_mov_b32(3, 0x80)); // s3 = 0
@@ -728,7 +726,7 @@ pub(super) fn packed_and_mix_f16_honor_f16_nearest_case(host: &Host) {
 
     let lower_with = |nearest: bool| {
         let was = super::lower::TEST_F16_NEAREST.replace(Some(nearest));
-        let res = host.translate_fixture(&native);
+        let res = Host::translate_fixture(host, &native);
         super::lower::TEST_F16_NEAREST.set(was);
         let (shader, _) = res.expect("lower");
         let facts = super::bitcode::take_last_ir_facts();
@@ -748,6 +746,7 @@ pub(super) fn packed_and_mix_f16_honor_f16_nearest_case(host: &Host) {
         facts_on.select_count
     );
 
+    let Some(host) = host else { return };
     let (root, pso) = host.compute_pipeline(&shader_on).expect("compute pipeline");
     let mut ud = vec![0u32; shader_on.user_data_dwords().max(1) as usize];
     for u in &shader_on.user_data {
@@ -788,13 +787,11 @@ pub(super) fn packed_and_mix_f16_honor_f16_nearest_case(host: &Host) {
 /// 3D texture samples (`dim = 2`) must extract and pass the Z offset.
 #[test]
 fn image_sample_lz_o_3d_applies_z_texel_offset() {
-    let Some((_serial, host)) = warp_host() else {
-        return;
-    };
-    image_sample_lz_o_3d_applies_z_texel_offset_case(&host);
+    let warp = warp_host();
+    image_sample_lz_o_3d_applies_z_texel_offset_case(warp.as_ref().map(|(_, host)| host));
 }
 
-pub(super) fn image_sample_lz_o_3d_applies_z_texel_offset_case(host: &Host) {
+pub(super) fn image_sample_lz_o_3d_applies_z_texel_offset_case(host: Option<&Host>) {
     use windows::Win32::Graphics::Direct3D12::*;
 
     let cases: &[(u32, f32)] = &[
@@ -889,7 +886,7 @@ pub(super) fn image_sample_lz_o_3d_applies_z_texel_offset_case(host: &Host) {
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
     };
 
-    let (shader, _) = host.translate_fixture(&native).expect("lower");
+    let (shader, _) = Host::translate_fixture(host, &native).expect("lower");
     validate_dxil(&shader.dxil);
 
     let mut texels = Vec::with_capacity(64);
@@ -910,6 +907,7 @@ pub(super) fn image_sample_lz_o_3d_applies_z_texel_offset_case(host: &Host) {
         ..Default::default()
     };
 
+    let Some(host) = host else { return };
     let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
     let out = host
         .dispatch(
@@ -944,13 +942,11 @@ pub(super) fn image_sample_lz_o_3d_applies_z_texel_offset_case(host: &Host) {
 /// fall back to mip-0 `textureGather`.
 #[test]
 fn image_gather4_l_2d_array_reads_explicit_mip_and_slice() {
-    let Some((_serial, host)) = warp_host() else {
-        return;
-    };
-    image_gather4_l_2d_array_reads_explicit_mip_and_slice_case(&host);
+    let warp = warp_host();
+    image_gather4_l_2d_array_reads_explicit_mip_and_slice_case(warp.as_ref().map(|(_, host)| host));
 }
 
-pub(super) fn image_gather4_l_2d_array_reads_explicit_mip_and_slice_case(host: &Host) {
+pub(super) fn image_gather4_l_2d_array_reads_explicit_mip_and_slice_case(host: Option<&Host>) {
     use windows::Win32::Graphics::Direct3D12::*;
 
     let mut words = vec![
@@ -1037,7 +1033,7 @@ pub(super) fn image_gather4_l_2d_array_reads_explicit_mip_and_slice_case(host: &
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
     };
 
-    let (shader, _) = host.translate_fixture(&native).expect("lower");
+    let (shader, _) = Host::translate_fixture(host, &native).expect("lower");
     validate_dxil(&shader.dxil);
 
     // 2 slices, 2 mips (4x4 mip 0, 2x2 mip 1), D3D subresource order:
@@ -1069,6 +1065,7 @@ pub(super) fn image_gather4_l_2d_array_reads_explicit_mip_and_slice_case(host: &
         ..Default::default()
     };
 
+    let Some(host) = host else { return };
     let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
     let out = host
         .dispatch(
@@ -1183,4 +1180,15 @@ fn image_gather4_l_cube_is_rejected_not_silently_dropped_to_mip0() {
         matches!(err, crate::ShaderError::Unsupported { .. }),
         "expected ShaderError::Unsupported, got {err:?}"
     );
+}
+
+#[test]
+fn translation_and_ir_checks_without_a_device() {
+    sampler_phi_with_d16_emits_valid_dxil_and_samples_correctly_case(None);
+    s_lshl_add_u32_sets_scc_to_unsigned_overflow_case(None);
+    s_min_max_sets_scc_to_comparison_result_case(None);
+    v_cvt_i16_f16_uses_integer_nan_check_and_matches_isa_case(None);
+    packed_and_mix_f16_honor_f16_nearest_case(None);
+    image_sample_lz_o_3d_applies_z_texel_offset_case(None);
+    image_gather4_l_2d_array_reads_explicit_mip_and_slice_case(None);
 }
