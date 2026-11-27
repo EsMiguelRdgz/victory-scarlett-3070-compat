@@ -35,6 +35,18 @@ const fn s_branch(rel: i16) -> u32 {
     0xBF82_0000 | (rel as u16 as u32)
 }
 
+const fn sop2(op: u8, sdst: u8, src0: u8, src1: u8) -> u32 {
+    0x8000_0000
+        | (op as u32 & 0x7F) << 23
+        | (sdst as u32 & 0x7F) << 16
+        | (src1 as u32) << 8
+        | src0 as u32
+}
+
+const fn v_mov_b32(vdst: u8, src0: u16) -> u32 {
+    0x7E00_0200 | ((vdst as u32) << 17) | (src0 as u32 & 0x1FF)
+}
+
 const fn v_mov_b32_lit(vdst: u8, lit: u32) -> [u32; 2] {
     [0x7E00_02FF | ((vdst as u32) << 17), lit]
 }
@@ -278,4 +290,188 @@ fn buffer_load_lds_is_rejected_not_silently_dropped() {
         matches!(err, crate::ShaderError::Unsupported { .. }),
         "expected ShaderError::Unsupported, got {err:?}"
     );
+}
+
+/// F-04a: AMD RDNA 2 ISA defines `s_lshl{1,2,3,4}_add_u32` as:
+///   temp = ((u64)S0 << k) + (u64)S1
+///   D    = temp[31:0]
+///   SCC  = (temp >= 2^32) ? 1 : 0
+#[test]
+fn s_lshl_add_u32_sets_scc_to_unsigned_overflow() {
+    let cases: &[(u8, u32, u32, u32, u32)] = &[
+        // (sop2_op, a, b, expected_lo, expected_scc)
+        (0x2E, 0x0000_0001, 0x0000_0001, 0x0000_0003, 0), // non-zero result, no overflow
+        (0x2E, 0x8000_0000, 0x0000_0000, 0x0000_0000, 1), // shift overflow, zero result
+        (0x2E, 0x4000_0000, 0x8000_0000, 0x0000_0000, 1), // add overflow, zero result
+        (0x2F, 0x4000_0000, 0x0000_0000, 0x0000_0000, 1), // lshl2 shift overflow
+        (0x30, 0x1FFF_FFFF, 0x0000_0007, 0xFFFF_FFFF, 0), // lshl3 max without overflow
+        (0x31, 0x1000_0000, 0x0000_0000, 0x0000_0000, 1), // lshl4 shift overflow
+        (0x31, 0x0FFF_FFFF, 0x0000_0010, 0x0000_0000, 1), // lshl4 add overflow (0xFFFFFFF0 + 0x10)
+    ];
+
+    let mut words = Vec::new();
+    words.push(s_mov_b32(1, 0x80)); // s1 = 0
+    // s_load_dwordx4 s[12:15], s[0:1], 0 (output UAV)
+    words.extend([0xF408_0300, 0xFA00_0000]);
+
+    for (idx, &(op, a, b, _, _)) in cases.iter().enumerate() {
+        words.extend(s_mov_b32_lit(4, a));
+        words.extend(s_mov_b32_lit(5, b));
+        words.push(sop2(op, 6, 4, 5)); // s6 = (s4 << k) + s5, SCC = overflow
+        words.push(sop2(0x04, 7, 0x80, 0x80)); // s_addc_u32 s7, 0, 0 -> s7 = SCC
+        words.push(v_mov_b32(0, 6));
+        words.push(v_mov_b32(1, 7));
+        words.extend(buffer_store_dword(0, 12, (idx * 8) as u16));
+        words.extend(buffer_store_dword(1, 12, (idx * 8 + 4) as u16));
+    }
+    words.push(S_ENDPGM);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+
+    let (shader, _) = build_compute_shader(&native).expect("lower");
+    validate_dxil(&shader.dxil);
+
+    let host = Host::new(true).expect("WARP SM 6.6 device");
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))],
+                views: &[View::RawUav((cases.len() * 2) as u32)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+
+    for (idx, &(op, a, b, exp_lo, exp_scc)) in cases.iter().enumerate() {
+        let got_lo = out[0][idx * 2];
+        let got_scc = out[0][idx * 2 + 1];
+        assert_eq!(
+            (got_lo, got_scc),
+            (exp_lo, exp_scc),
+            "case {idx} (op={op:#x}, a={a:#x}, b={b:#x}): got ({got_lo:#x}, scc={got_scc}), expected ({exp_lo:#x}, scc={exp_scc})"
+        );
+    }
+}
+
+/// F-04b: AMD RDNA 2 ISA defines `s_min/max_{i,u}32` as setting `SCC` to the
+/// relational comparison predicate (`S0 < S1` for min, `S0 > S1` for max),
+/// not `result != 0`.
+#[test]
+fn s_min_max_sets_scc_to_comparison_result() {
+    let cases: &[(u8, u32, u32, u32, u32)] = &[
+        // (sop2_op, a, b, expected_res, expected_scc)
+        (0x07, 0, 5, 0, 1),                                      // s_min_u32(0, 5): res=0, SCC=1
+        (0x07, 5, 3, 3, 0),                                      // s_min_u32(5, 3): res=3, SCC=0
+        (0x07, 4, 4, 4, 0),                                      // s_min_u32(4, 4): tie -> SCC=0
+        (0x09, 5, 0, 5, 1),                                      // s_max_u32(5, 0): res=5, SCC=1
+        (0x09, 0, 5, 5, 0),                                      // s_max_u32(0, 5): res=5, SCC=0
+        (0x06, (-5i32) as u32, 0, (-5i32) as u32, 1),            // s_min_i32(-5, 0): SCC=1
+        (0x06, 0, (-5i32) as u32, (-5i32) as u32, 0),            // s_min_i32(0, -5): SCC=0
+        (0x08, 0, (-5i32) as u32, 0, 1),                         // s_max_i32(0, -5): res=0, SCC=1
+        (0x08, (-5i32) as u32, (-2i32) as u32, (-2i32) as u32, 0), // s_max_i32(-5, -2): SCC=0
+    ];
+
+    let mut words = Vec::new();
+    words.push(s_mov_b32(1, 0x80)); // s1 = 0
+    words.extend([0xF408_0300, 0xFA00_0000]); // s_load_dwordx4 s[12:15], s[0:1], 0
+
+    for (idx, &(op, a, b, _, _)) in cases.iter().enumerate() {
+        words.extend(s_mov_b32_lit(4, a));
+        words.extend(s_mov_b32_lit(5, b));
+        words.push(sop2(op, 6, 4, 5)); // s6 = min/max(s4, s5), SCC = cmp(s4, s5)
+        words.push(sop2(0x0A, 7, 0x81, 0x80)); // s_cselect_b32 s7, 1, 0
+        words.push(v_mov_b32(0, 6));
+        words.push(v_mov_b32(1, 7));
+        words.extend(buffer_store_dword(0, 12, (idx * 8) as u16));
+        words.extend(buffer_store_dword(1, 12, (idx * 8 + 4) as u16));
+    }
+    words.push(S_ENDPGM);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+
+    let (shader, _) = build_compute_shader(&native).expect("lower");
+    validate_dxil(&shader.dxil);
+
+    let host = Host::new(true).expect("WARP SM 6.6 device");
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))],
+                views: &[View::RawUav((cases.len() * 2) as u32)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+
+    for (idx, &(op, a, b, exp_res, exp_scc)) in cases.iter().enumerate() {
+        let got_res = out[0][idx * 2];
+        let got_scc = out[0][idx * 2 + 1];
+        assert_eq!(
+            (got_res, got_scc),
+            (exp_res, exp_scc),
+            "case {idx} (op={op:#x}, a={a:#x}, b={b:#x}): got ({got_res:#x}, scc={got_scc}), expected ({exp_res:#x}, scc={exp_scc})"
+        );
+    }
 }
