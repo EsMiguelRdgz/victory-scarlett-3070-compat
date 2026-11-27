@@ -259,15 +259,16 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// nothing. There 8-bit RGBA stands in: the same channels in the same
 /// order, every 4-bit level exact and every 5-bit level within 1/510.
 /// The title also renders to R9G9B9E5 (67), which no PC GPU does: 16-bit
-/// float RGBA stands in, with at least R9G9B9E5's precision and range.
+/// float RGBA (10) stands in, with at least R9G9B9E5's precision and range
+/// ([`rgb9e5_stand_in`]).
 /// The title's pipelines and views of such targets name the stand-in too
 /// ([`view_format`], the host view checks).
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 26)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
+    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, rgb9e5_stand_in())];
+    let Some(i) = stand_ins.iter().position(|&(f, _)| f == format) else {
         return format;
     };
     #[cfg(windows)]
@@ -275,7 +276,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
         use windows::Win32::Graphics::Direct3D12::*;
         static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, to)| {
+            stand_ins.map(|(f, to)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -301,10 +302,29 @@ pub(crate) fn target_format(format: u32) -> u32 {
             })
         });
         if refused[i] {
-            return STAND_INS[i].1;
+            return stand_ins[i].1;
         }
     }
     format
+}
+
+/// The host format of render targets the title makes in R9G9B9E5 (67).
+/// R16G16B16A16_FLOAT (10) by default: 10 mantissa bits a channel against
+/// R9G9B9E5's 9, measured in `victory_formats::packed_float` (worst error
+/// 4.6e-4 of the brightest channel, 1,025 levels an octave, against
+/// R9G9B9E5's 1.9e-3 and 257). `VICTORY_RGB9E5_STAND_IN=r11g11b10`:
+/// R11G11B10_FLOAT (26), half the memory (4 bytes a texel against 8) and
+/// 6/6/5 mantissa bits (1.5e-2 and 33 levels in blue: about 8x wider bands
+/// in smooth light), what the RTX 3070 fork (707d7d9) made the default.
+pub(crate) fn rgb9e5_stand_in() -> u32 {
+    static TO: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TO.get_or_init(|| {
+        let small = std::env::var("VICTORY_RGB9E5_STAND_IN").is_ok_and(|v| v.trim().eq_ignore_ascii_case("r11g11b10"));
+        if small {
+            tracing::info!("VICTORY_RGB9E5_STAND_IN=r11g11b10: R9G9B9E5 targets as R11G11B10_FLOAT (less precision: banding in smooth light)");
+        }
+        if small { 26 } else { 10 }
+    })
 }
 
 /// Whether the host copy of the title texture `this` is in a stand-in
@@ -4250,6 +4270,25 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// (M1) The default stand-in for R9G9B9E5 targets keeps every channel's
+    /// precision and the whole range: no banding the console would not show.
+    #[test]
+    fn the_rgb9e5_stand_in_keeps_its_precision_and_range() {
+        use victory_formats::packed_float::{RGB9E5_MAX, mantissa_bits, round_trip};
+        if std::env::var_os("VICTORY_RGB9E5_STAND_IN").is_some() {
+            eprintln!("VICTORY_RGB9E5_STAND_IN set: the default is not what runs; skipped");
+            return;
+        }
+        let to = rgb9e5_stand_in();
+        let (have, need) = (mantissa_bits(to).expect("a described format"), mantissa_bits(67).unwrap());
+        assert!(have.iter().zip(need).all(|(h, n)| *h >= n), "stand-in {to}: {have:?} mantissa bits against {need:?}");
+        // The largest value R9G9B9E5 holds is held (16-bit float: 65504).
+        let top = round_trip(to, [RGB9E5_MAX; 3]).unwrap();
+        assert!(top.iter().all(|&v| (v - RGB9E5_MAX).abs() <= RGB9E5_MAX * 2f32.powi(-10)), "{top:?}");
+        // And one texel the size of R9G9B9E5's or more: 8 bytes for RGBA16F.
+        assert!(element(to).is_some_and(|e| e.0 >= 4), "{:?}", element(to));
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
