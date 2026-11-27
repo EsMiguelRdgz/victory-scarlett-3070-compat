@@ -47,12 +47,19 @@ mod tests {
         fn f(_: usize, len: usize) {
             GOT.fetch_add(len as u64, Relaxed);
         }
-        on_title_memory_unmapped(f);
+        // The slot is set once per process: a test that made the host first
+        // has registered the host's function, and then ours is not called.
+        let ours = UNMAPPED.set(f).is_ok() || UNMAPPED.get() == Some(&(f as fn(usize, usize)));
         let before = UNMAPPED_SEEN[1].load(Relaxed);
         title_memory_unmapped(0x1000_0000, 0x1_0000);
         title_memory_unmapped(0x1000_0000, 0);
-        assert_eq!(UNMAPPED_SEEN[1].load(Relaxed) - before, 0x1_0000);
-        assert!(GOT.load(Relaxed) >= 0x1_0000);
+        // (Other tests unmap at the same time: at least ours is counted.)
+        assert!(UNMAPPED_SEEN[1].load(Relaxed) - before >= 0x1_0000);
+        if ours {
+            assert!(GOT.load(Relaxed) >= 0x1_0000);
+        } else {
+            assert!(UNMAPPED.get().is_some(), "something is registered");
+        }
     }
 }
 

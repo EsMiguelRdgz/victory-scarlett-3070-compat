@@ -2676,6 +2676,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
         const KIND_DISPATCH: u32 = 2;
         const STRIDE: u32 = 12;
+        // 33 groups of 64 threads (2,112 of the budget): more than the 2,048
+        // the two big records that fit leave, whether or not the third, which
+        // does not fit, takes the rest (`rest()`).
+        const SMALL_GROUPS: u32 = 33;
         let signature = {
             let arg = D3D12_INDIRECT_ARGUMENT_DESC {
                 Type: D3D12_INDIRECT_ARGUMENT_TYPE(KIND_DISPATCH as i32),
@@ -2696,7 +2700,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             sig.unwrap()
         };
-        // Three records of 65,535 x 16 groups: about half the budget each.
+        // Three records of 65,535 x 16 groups: about half the budget each
+        // (67,107,840 of 134,217,728).
         let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE)) else {
             return;
         };
@@ -2716,7 +2721,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     12,
                 );
             }
-            std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr().cast::<u8>(), small_ptr, 12);
+            std::ptr::copy_nonoverlapping([SMALL_GROUPS, 1, 1].as_ptr().cast::<u8>(), small_ptr, 12);
             std::ptr::write_bytes(hits_ptr, 0, 256);
         }
         // SAFETY: a live buffer.
@@ -2739,8 +2744,9 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             list.reset();
             // SAFETY: the list has run; a mapped buffer.
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
-            // The small record comes after the big ones spent the budget:
-            // it runs empty, in every round alike (none carries over).
+            // The small record comes after the big ones spent all but
+            // 2,048 of the budget: it does not fit and runs empty, in every
+            // round alike (none carries over).
             assert_eq!(hits, 0, "round {round}: the spent budget empties the record after it");
         }
         // A recording with only the small record: the budget is empty
@@ -2759,7 +2765,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         list.reset();
         // SAFETY: the list has run; a mapped buffer.
         let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
-        assert_eq!(hits, 1, "the budget starts empty at the next submission");
+        assert_eq!(hits, SMALL_GROUPS, "the budget starts empty at the next submission");
     }
 
     /// Records the dispatch records `groups` (three words each, `step`
@@ -3192,7 +3198,19 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            // Each record costs 2^26 per execution, and records are charged
+            // whole or not at all. One that does not fit takes the rest with
+            // `VICTORY_INDIRECT_REST=1`, and nothing by default.
+            let cost = (1u32 << 26) * times;
+            let mut want = 0u32;
+            for _ in 0..records {
+                if BUDGET - want >= cost {
+                    want += cost;
+                } else if rest() == 1 {
+                    want = BUDGET;
+                }
+            }
+            assert_eq!(spent, want, "{times} times {records}: spent");
         }
     }
 

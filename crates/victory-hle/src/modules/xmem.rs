@@ -3028,6 +3028,10 @@ mod tests {
     #[test]
     fn a_title_thread_goes_on_using_the_rest_of_a_view() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        // The runtime's fault handler (installed with the safe copies) is
+        // what carries a title thread over the moment `unmap` remaps the
+        // part of the view that stays; without it the test races itself.
+        victory_gpu::install_fault_handler();
         let pages = allocate(4);
         for _ in 0..200 {
             // A new reservation each time: the pieces of a view cut up stay

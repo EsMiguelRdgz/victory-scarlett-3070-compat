@@ -138,5 +138,13 @@ pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     Remapping, title_memory_remapping, title_memory_remapping_in, remap_notes_take, title_memory_splitting, title_memory_unmapping, title_memory_written,
 };
+/// Installs the vectored handler that lets a thread touching a page taken
+/// away for the moment of a mapping change wait for it (`watch::came_back`).
+/// The runtime installs it with the safe copies (`VICTORY_SAFE_COPY`, on by
+/// default); tests that change mappings without the GPU side call this.
+#[cfg(windows)]
+pub fn install_fault_handler() {
+    watch::install();
+}
 #[cfg(windows)]
 pub use lockmeter::kernel_will_write; // (coder H) watch::writing, noted for the F23 meter first
