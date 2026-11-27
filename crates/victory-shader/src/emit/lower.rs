@@ -11968,10 +11968,10 @@ impl<'a> Lower<'a> {
                     if dmask.count_ones() != 1 {
                         return Err("a gather of several channels");
                     }
-                    if matches!(name, "image_gather4_l" | "image_gather4_l_o")
-                        && coords == 2
-                        && spatial == 2
-                    {
+                    if matches!(name, "image_gather4_l" | "image_gather4_l_o") {
+                        if !(spatial == 2 && (coords == 2 || (coords == 3 && kind == 7))) {
+                            return Err("a gather with explicit level on this dimension");
+                        }
                         // The host's gather has no level: it read level 0
                         // where the title names one (the depth pyramid its
                         // occlusion tests read: most of the world was
@@ -12020,6 +12020,17 @@ impl<'a> Lower<'a> {
                                 *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
                             }
                         }
+                        let slice = if kind == 7 {
+                            let layers = self.s.m.extract(c, d, 2);
+                            let layers = self.s.m.cast(c, Cast::UiToFp, layers, f32t);
+                            let last = self.s.m.bin(c, Bin::Sub, layers, one);
+                            let s = self.unary(26, cs[2]); // round to nearest
+                            let s = self.binary(35, s, zero);
+                            let s = self.binary(36, s, last);
+                            self.s.m.cast(c, Cast::FpToSi, s, i32t)
+                        } else {
+                            iu
+                        };
                         let ch = dmask.trailing_zeros();
                         let mut g = [fu; 4];
                         let mut read = None;
@@ -12031,7 +12042,7 @@ impl<'a> Lower<'a> {
                                 Attr::ReadOnly,
                                 self.s.t.res_ret,
                                 66,
-                                &[h, mip, x, y, iu, iu, iu, iu],
+                                &[h, mip, x, y, slice, iu, iu, iu],
                             );
                             *slot = self.s.m.extract(c, r, ch);
                             read = Some(r);

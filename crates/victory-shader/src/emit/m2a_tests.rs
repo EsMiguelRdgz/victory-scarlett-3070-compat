@@ -945,3 +945,230 @@ fn image_sample_lz_o_3d_applies_z_texel_offset() {
         );
     }
 }
+
+/// F-11b (part 1): `image_gather4_l` on `Texture2DArray` (`dim = 5`) must read
+/// the four texels from the explicit mip level and array slice, not silently
+/// fall back to mip-0 `textureGather`.
+#[test]
+fn image_gather4_l_2d_array_reads_explicit_mip_and_slice() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    let mut words = vec![
+        s_mov_b32(1, 0x80), // s1 = 0
+        s_mov_b32(3, 0x80), // s3 = 0
+        0xF40C_0400,
+        0xFA00_0000, // 2D array SRV to s[16:23] from s[0:1]
+        0xF408_0300,
+        0xFA00_0020, // output RawUav to s[12:15] from s[0:1]+32
+        0xF408_0601,
+        0xFA00_0000, // sampler to s[24:27] from s[2:3]
+    ];
+    // addr = (u=0.5, v=0.5, slice=1.0, lod=1.0)
+    words.extend(v_mov_b32_lit(0, 0.5f32.to_bits()));
+    words.extend(v_mov_b32_lit(1, 0.5f32.to_bits()));
+    words.extend(v_mov_b32_lit(2, 1.0f32.to_bits()));
+    words.extend(v_mov_b32_lit(3, 1.0f32.to_bits()));
+    // MIMG image_gather4_l (op=0x44), dim=5 (2D_ARRAY: 5<<3=0x28), dmask=1 (R: 0x100)
+    // vdata=v[8:11], vaddr=v[0:3], srsrc=s[16:23], ssamp=s[24:27]
+    words.extend([0xF000_0128 | (0x44u32 << 18), 0x00C4_0800]);
+    for ch in 0..4u8 {
+        words.extend(buffer_store_dword(8 + ch, 12, u16::from(ch) * 4));
+    }
+    words.push(S_ENDPGM);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Sampler,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 3 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+
+    let (shader, _) = build_compute_shader(&native).expect("lower");
+    validate_dxil(&shader.dxil);
+
+    // 2 slices, 2 mips (4x4 mip 0, 2x2 mip 1), D3D subresource order:
+    // slice 0 mip 0 (16 texels = 10.0), slice 0 mip 1 (20,21,22,23),
+    // slice 1 mip 0 (16 texels = 11.0), slice 1 mip 1 (30,31,32,33).
+    let mut texels = Vec::new();
+    texels.extend(std::iter::repeat_n([10.0f32, 0.0, 0.0, 1.0], 16));
+    texels.extend([[20.0, 0.0, 0.0, 1.0], [21.0, 0.0, 0.0, 1.0], [22.0, 0.0, 0.0, 1.0], [23.0, 0.0, 0.0, 1.0]]);
+    texels.extend(std::iter::repeat_n([11.0f32, 0.0, 0.0, 1.0], 16));
+    texels.extend([[30.0, 0.0, 0.0, 1.0], [31.0, 0.0, 0.0, 1.0], [32.0, 0.0, 0.0, 1.0], [33.0, 0.0, 0.0, 1.0]]);
+
+    let sampler = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        MaxAnisotropy: 1,
+        ..Default::default()
+    };
+
+    let host = Host::new(true).expect("WARP SM 6.6 device");
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))],
+                views: &[View::Texture2DArray(4, 4, 2, 2, &texels), View::RawUav(4)],
+                samplers: &[sampler],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+
+    let got: Vec<f32> = out[0].iter().copied().map(f32::from_bits).collect();
+    // Gather order: (u0,v1), (u1,v1), (u1,v0), (u0,v0) on 2x2 mip 1 of slice 1.
+    assert_eq!(got, vec![32.0, 33.0, 31.0, 30.0], "got {got:?}");
+}
+
+/// F-11b (part 2): `image_gather4_l` on `TextureCube` (`dim = 3`) cannot be
+/// faithfully lowered in DXIL (`textureGather` has no LOD, `textureLoad` does
+/// not support cubes) and must fail explicitly rather than silently reading mip 0.
+#[test]
+fn image_gather4_l_cube_is_rejected_not_silently_dropped_to_mip0() {
+    let mut words = vec![
+        s_mov_b32(1, 0x80),
+        s_mov_b32(3, 0x80),
+        0xF40C_0400,
+        0xFA00_0000, // Cube SRV to s[16:23]
+        0xF408_0300,
+        0xFA00_0020, // RawUav to s[12:15]
+        0xF408_0601,
+        0xFA00_0000, // sampler to s[24:27]
+    ];
+    words.extend(v_mov_b32_lit(0, 1.5f32.to_bits()));
+    words.extend(v_mov_b32_lit(1, 1.5f32.to_bits()));
+    words.extend(v_mov_b32_lit(2, 0.0f32.to_bits()));
+    words.extend(v_mov_b32_lit(3, 1.0f32.to_bits()));
+    // MIMG image_gather4_l (op=0x44), dim=3 (CUBE: 3<<3=0x18), dmask=1 (R: 0x100)
+    words.extend([0xF000_0118 | (0x44u32 << 18), 0x00C4_0800]);
+    words.extend(buffer_store_dword(8, 12, 0));
+    words.push(S_ENDPGM);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Sampler,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 1,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 3 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+
+    let err = build_compute_shader(&native)
+        .err()
+        .expect("image_gather4_l on cube must fail explicitly rather than silently dropping LOD");
+    assert!(
+        matches!(err, crate::ShaderError::Unsupported { .. }),
+        "expected ShaderError::Unsupported, got {err:?}"
+    );
+}
