@@ -341,6 +341,13 @@ pub(crate) fn stands_in(this: This) -> bool {
             .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
 }
 
+/// The format the title made texture `this` in (the console's own
+/// numbering); `None` for no resource.
+#[cfg(windows)]
+pub(crate) fn title_format(this: This) -> Option<u32> {
+    (!this.is_null()).then(|| resource(this).desc.format)
+}
+
 /// Depth textures the title also asks unordered access for (the console
 /// allows both; the host copy loses the unordered access): how many were
 /// made, and how often such a texture was bound as the depth target,
@@ -644,6 +651,69 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// How a format's channels hold numbers, for the casts D3D12 allows
+/// between fully typed formats of one family (relaxed format casting,
+/// `CastingFullyTypedFormatSupported`, RS2+): any two formats of a family
+/// but float with non-float and SNORM with UNORM. `None` for typeless,
+/// depth and formats outside the families of [`family`] (they are not cast).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Numbers {
+    Float,
+    Unorm,
+    Snorm,
+    Uint,
+    Sint,
+}
+
+pub(crate) fn numbers(format: u32) -> Option<Numbers> {
+    use Numbers::*;
+    Some(match format {
+        2 | 6 | 10 | 16 | 34 | 41 | 54 => Float,
+        11 | 24 | 28 | 29 | 35 | 49 | 56 | 61 | 71 | 72 | 74 | 75 | 77 | 78 | 80 | 83 | 87 | 88 | 91 | 93 | 98
+        | 99 => Unorm,
+        13 | 31 | 37 | 51 | 58 | 63 | 81 | 84 => Snorm,
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => Uint,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => Sint,
+        _ => return None,
+    })
+}
+
+/// Whether a view in `view` of a fully typed resource in `own` is a cast
+/// D3D12 allows (see [`Numbers`]): same family, both typed colour formats,
+/// not float with non-float, not SNORM with UNORM.
+pub(crate) fn cast_allowed(view: u32, own: u32) -> bool {
+    use Numbers::*;
+    if view == own {
+        return true;
+    }
+    let (Some(a), Some(b)) = (numbers(view), numbers(own)) else {
+        return false;
+    };
+    family(view) == family(own)
+        && (a == Float) == (b == Float)
+        && !matches!((a, b), (Unorm, Snorm) | (Snorm, Unorm))
+}
+
+/// Colour formats that store alpha.
+pub(crate) fn stores_alpha(format: u32) -> bool {
+    matches!(format, 1..=4 | 9..=14 | 23..=25 | 27..=32 | 65 | 70..=78 | 86 | 87 | 89..=91 | 97..=99 | 115)
+}
+
+/// Colour formats that store no alpha (it reads as 1, and blending takes
+/// destination alpha as 1).
+pub(crate) fn lacks_alpha(format: u32) -> bool {
+    matches!(format, 5..=8 | 15..=18 | 26 | 33..=38 | 41..=43 | 48..=52 | 54 | 56..=64 | 67..=69 | 79..=85 | 88 | 92..=96)
+}
+
+/// Whether a texture the title makes in `title` and the host holds in
+/// `host` (a stand-in, [`target_format`]) has alpha the title's has not:
+/// R9G9B9E5 in R16G16B16A16_FLOAT. Shaders must read its alpha as 1 and
+/// blending must take its destination alpha as 1, as for the title's
+/// format, whatever the stand-in's alpha holds.
+pub(crate) fn alpha_implied(title: u32, host: u32) -> bool {
+    lacks_alpha(title) && stores_alpha(host)
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -734,6 +804,10 @@ const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
 };
 
 /// One subresource's upload footprint (offset 0), row count and unpadded row size.
+/// [`NO_FOOTPRINT`], for tests that compare footprints.
+#[cfg(test)]
+pub(crate) const NO_FOOTPRINT_FOR_TESTS: PlacedFootprint = NO_FOOTPRINT;
+
 fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32, u64)> {
     const PITCH: u64 = 256;
     if desc.dimension == BUFFER {
@@ -4288,6 +4362,31 @@ mod tests {
         assert!(top.iter().all(|&v| (v - RGB9E5_MAX).abs() <= RGB9E5_MAX * 2f32.powi(-10)), "{top:?}");
         // And one texel the size of R9G9B9E5's or more: 8 bytes for RGBA16F.
         assert!(element(to).is_some_and(|e| e.0 >= 4), "{:?}", element(to));
+    }
+
+    #[test]
+    fn casts_follow_d3d12_relaxed_casting() {
+        // Allowed: within a family, sRGB with UNORM, UNORM with UINT/SINT,
+        // SNORM with UINT/SINT, a format with itself.
+        for (a, b) in [(28, 29), (87, 91), (88, 93), (71, 72), (98, 99), (28, 30), (28, 32), (31, 30), (41, 41), (24, 25)] {
+            assert!(cast_allowed(a, b) && cast_allowed(b, a), "{a} with {b}");
+        }
+        // Refused: float with non-float, SNORM with UNORM, across families,
+        // typeless and depth.
+        for (a, b) in [(41, 42), (10, 11), (54, 56), (28, 31), (13, 11), (28, 87), (28, 27), (40, 41), (45, 46)] {
+            assert!(!cast_allowed(a, b), "{a} with {b}");
+        }
+    }
+
+    #[test]
+    fn a_format_stores_alpha_or_lacks_it_never_both() {
+        for f in 0..200 {
+            assert!(!(stores_alpha(f) && lacks_alpha(f)), "format {f}");
+        }
+        assert!(alpha_implied(67, 10));
+        assert!(!alpha_implied(67, 26), "R11G11B10 has no alpha either");
+        assert!(!alpha_implied(86, 28), "B5G5R5A1 has alpha");
+        assert!(!alpha_implied(10, 10));
     }
 
     #[test]
