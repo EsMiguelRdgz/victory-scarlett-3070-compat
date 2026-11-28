@@ -715,8 +715,20 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
-        host.close();
+    {
+        if !this.is_null() {
+            // SAFETY: the title passes one of our lists.
+            unsafe {
+                (*this.cast::<List>())
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_closed_retained();
+            }
+        }
+        if let Some(host) = host_list(this) {
+            host.close();
+        }
     }
     S_OK
 }

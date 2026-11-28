@@ -10613,6 +10613,7 @@ impl Meter {
             // (C3, `VICTORY_METER_THREAD`, from another-victory-fork f36a0fc)
             // The lines of every 5 s: made by a thread of ours when on.
             let lines = move || {
+            tracing::info!("{}", crate::descriptor::host::dynamic_report_line());
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

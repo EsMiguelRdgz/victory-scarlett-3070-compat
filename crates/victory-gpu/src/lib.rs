@@ -51,6 +51,8 @@ mod holders; // (fox F) VICTORY_HOLDERS: which buffer of ours lies where in the 
 mod fixture;
 #[cfg(all(windows, test))]
 mod perf_audit;
+#[cfg(all(windows, test))]
+mod perf_alloc_review;
 #[cfg(windows)]
 mod host;
 #[cfg(all(test, windows))]

@@ -978,3 +978,554 @@ fn shader_descriptor_boundary_numerical_readback() {
     release_com(guest_buffer);
     release_com(other);
 }
+
+#[test]
+fn dynamic_allocator_warp_shader_reads_new_value_after_valid_reuse() {
+    if std::env::var_os("SCARLETT_REUSE_NUMERICAL_CHILD").is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+            .env("SCARLETT_REUSE_NUMERICAL_CHILD", "1")
+            .env("SCARLETT_REPLAY_FIXTURE", "1")
+            .env("VICTORY_LATE_WAIT", "1")
+            .env("VICTORY_RELAY", "0")
+            .env("VICTORY_D3D12_WARP", "1")
+            .spawn()
+            .expect("spawn reuse numerical shader child");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                if status.code() == Some(77) {
+                    eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+                    return;
+                }
+                assert!(status.success(), "reuse numerical shader child exited {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("WATCHDOG TIMEOUT (30s) in dynamic_allocator_warp_shader_reads_new_value_after_valid_reuse");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let Some(host) = crate::host::host() else {
+        std::process::exit(77);
+    };
+    let (root, pso) = build_descriptor_read_pso(&host.device);
+    let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+    let sampler_obj = crate::descriptor::test_shader_visible_heap(true, 8);
+    let host_heap = crate::descriptor::heap(heap_obj).host().expect("view heap");
+    let sampler_heap = crate::descriptor::heap(sampler_obj).host().expect("sampler heap");
+
+    let (buf_a, ptr_a) = host.upload_buffer(256).expect("buf A");
+    let (buf_b, ptr_b) = host.upload_buffer(256).expect("buf B");
+    unsafe {
+        ptr_a.cast::<u32>().write(0xCAFE_0001);
+        ptr_b.cast::<u32>().write(0xBEEF_0002);
+    }
+    let uav_buf: ID3D12Resource = unsafe {
+        let mut r: Option<ID3D12Resource> = None;
+        host.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut r,
+            )
+            .expect("uav buf");
+        r.unwrap()
+    };
+    let readback = host.read_back_buffer(256).expect("readback");
+    let uav_gpu = unsafe { uav_buf.GetGPUVirtualAddress() };
+
+    let dispatch_and_read = |slot: u32, buf: &ID3D12Resource| -> u32 {
+        host_heap.raw_at(slot, buf, 0, 256);
+        let list = host.new_list().expect("new list");
+        list.note_descriptor_gate(host_heap.gate());
+        list.note_descriptor_gate(sampler_heap.gate());
+        unsafe {
+            list.list
+                .SetDescriptorHeaps(&[Some(host_heap.heap.clone()), Some(sampler_heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list
+                .SetComputeRootDescriptorTable(0, host_heap.gpu_handle(slot));
+            list.list.SetComputeRootUnorderedAccessView(1, uav_gpu);
+            list.list.Dispatch(1, 1, 1);
+            let to_copy = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&uav_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.list.ResourceBarrier(&[to_copy]);
+            list.list.CopyBufferRegion(&readback, 0, &uav_buf, 0, 4);
+            let to_uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&uav_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+            };
+            list.list.ResourceBarrier(&[to_uav]);
+        }
+        list.close();
+        host.execute(&[&list]);
+        unsafe {
+            let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped)).expect("map readback");
+            let val = mapped.cast::<u32>().read();
+            readback.Unmap(0, None);
+            val
+        }
+    };
+
+    // Pin a sentinel block after `slot_a` so releasing `slot_a` creates a 1-slot
+    // best-fit hole that MUST be reused by the next `dynamic(1)`.
+    let slot_a = host_heap.dynamic(1).expect("slot A");
+    let sentinel = host_heap.dynamic(4).expect("sentinel");
+    let val1 = dispatch_and_read(slot_a, &buf_a);
+    assert_eq!(val1, 0xCAFE_0001, "first dispatch must read buf_a");
+
+    // Release `slot_a` after confirmed GPU completion and reallocate.
+    host_heap.release(slot_a, 1);
+    let slot_reused = host_heap.dynamic(1).expect("reused slot");
+    assert_eq!(
+        slot_reused, slot_a,
+        "best-fit allocator must deterministically reuse the released 1-slot hole"
+    );
+
+    let val2 = dispatch_and_read(slot_reused, &buf_b);
+    assert_eq!(
+        val2, 0xBEEF_0002,
+        "after retirement and valid reuse of the same dynamic slot, WARP shader must read buf_b"
+    );
+
+    host_heap.release(slot_reused, 1);
+    host_heap.release(sentinel, 4);
+    assert_eq!(host_heap.dynamic_free(), host_heap.dynamic_count());
+    release_com(heap_obj);
+    release_com(sampler_obj);
+}
+
+#[test]
+fn dynamic_allocator_warp_reads_after_repeated_reuse_and_delayed_retirement() {
+    if std::env::var_os("SCARLETT_REUSE_RETIRE_CHILD").is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+            .env("SCARLETT_REUSE_RETIRE_CHILD", "1")
+            .env("SCARLETT_REPLAY_FIXTURE", "1")
+            .env("VICTORY_LATE_WAIT", "1")
+            .env("VICTORY_RELAY", "0")
+            .env("VICTORY_D3D12_WARP", "1")
+            .spawn()
+            .expect("spawn reuse/retire numerical shader child");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                if status.code() == Some(77) {
+                    eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+                    return;
+                }
+                assert!(status.success(), "reuse/retire numerical shader child exited {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("WATCHDOG TIMEOUT (30s) in dynamic_allocator_warp_reads_after_repeated_reuse_and_delayed_retirement");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let Some(host) = crate::host::host() else {
+        std::process::exit(77);
+    };
+    let (root, pso) = build_descriptor_read_pso(&host.device);
+    let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+    let sampler_obj = crate::descriptor::test_shader_visible_heap(true, 8);
+    let host_heap = crate::descriptor::heap(heap_obj).host().expect("view heap");
+    let sampler_heap = crate::descriptor::heap(sampler_obj).host().expect("sampler heap");
+
+    let uav_buf: ID3D12Resource = unsafe {
+        let mut r: Option<ID3D12Resource> = None;
+        host.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut r,
+            )
+            .expect("uav buf");
+        r.unwrap()
+    };
+    let readback = host.read_back_buffer(256).expect("readback");
+    let uav_gpu = unsafe { uav_buf.GetGPUVirtualAddress() };
+
+    let dispatch_and_read = |slot: u32, buf: Option<&ID3D12Resource>| -> u32 {
+        if let Some(buf) = buf {
+            host_heap.raw_at(slot, buf, 0, 256);
+        }
+        let list = host.new_list().expect("new list");
+        list.note_descriptor_gate(host_heap.gate());
+        list.note_descriptor_gate(sampler_heap.gate());
+        unsafe {
+            list.list
+                .SetDescriptorHeaps(&[Some(host_heap.heap.clone()), Some(sampler_heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list
+                .SetComputeRootDescriptorTable(0, host_heap.gpu_handle(slot));
+            list.list.SetComputeRootUnorderedAccessView(1, uav_gpu);
+            list.list.Dispatch(1, 1, 1);
+            let to_copy = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&uav_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.list.ResourceBarrier(&[to_copy]);
+            list.list.CopyBufferRegion(&readback, 0, &uav_buf, 0, 4);
+            let to_uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&uav_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+            };
+            list.list.ResourceBarrier(&[to_uav]);
+        }
+        list.close();
+        host.execute(&[&list]);
+        unsafe {
+            let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped)).expect("map readback");
+            let val = mapped.cast::<u32>().read();
+            readback.Unmap(0, None);
+            val
+        }
+    };
+
+    // M3C-2AR: every buffer below is owned only by the slot that views it
+    // (the local handle is dropped right after the view is written), so each
+    // release hands its buffer to the delayed retirement queue. A neighbour
+    // in the same 64-bit occupancy word must keep its resource and value
+    // across all of it.
+    let slot_a = host_heap.dynamic(1).expect("slot A");
+    let neighbour = host_heap.dynamic(4).expect("neighbour");
+    assert_eq!(neighbour, slot_a + 1, "neighbour shares slot A's occupancy word");
+    let (buf_n, ptr_n) = host.upload_buffer(256).expect("neighbour buffer");
+    unsafe { ptr_n.cast::<u32>().write(0xC0DE_0003) };
+    host_heap.raw_at(neighbour, &buf_n, 0, 256);
+    drop(buf_n);
+    assert_eq!(host_heap.test_kept(neighbour), (true, true));
+    assert_eq!(dispatch_and_read(neighbour, None), 0xC0DE_0003, "neighbour value");
+
+    let mut slot = slot_a;
+    let first = {
+        let (buf, ptr) = host.upload_buffer(256).expect("buffer 0");
+        unsafe { ptr.cast::<u32>().write(0xCAFE_0001) };
+        dispatch_and_read(slot, Some(&buf))
+    };
+    assert_eq!(first, 0xCAFE_0001, "first dispatch must read the first buffer");
+    for round in 0..8u32 {
+        assert_eq!(host_heap.test_kept(slot), (true, true), "round {round}: slot holds its buffer");
+        // The dispatch has completed (`execute` waits): a legitimate release.
+        host_heap.release(slot, 1);
+        assert_eq!(host_heap.test_kept(slot), (false, false), "round {round}: release detached the buffer");
+        assert_eq!(host_heap.test_kept(neighbour), (true, true), "round {round}: neighbour detached");
+        slot = host_heap.dynamic(1).expect("reuse");
+        assert_eq!(slot, slot_a, "best fit reuses the 1-slot hole");
+        let value = 0x5EED_0000 | round;
+        let (buf, ptr) = host.upload_buffer(256).expect("round buffer");
+        unsafe { ptr.cast::<u32>().write(value) };
+        let read = dispatch_and_read(slot, Some(&buf));
+        assert_eq!(read, value, "round {round}: reused slot must read the new buffer");
+        // `buf` drops here: the slot is now its only owner.
+    }
+    // The neighbour's view was written once, before all of the above; its
+    // buffer has no owner but the slot. It must still read its own value.
+    assert_eq!(dispatch_and_read(neighbour, None), 0xC0DE_0003, "neighbour value after 8 reuse rounds");
+    host_heap.release(slot, 1);
+    host_heap.release(neighbour, 4);
+    assert_eq!(host_heap.test_kept(neighbour), (false, false));
+    assert_eq!(host_heap.dynamic_free(), host_heap.dynamic_count());
+    release_com(heap_obj);
+    release_com(sampler_obj);
+}
+
+/// Phase 4 (M3C-2A): Dynamic descriptor allocator benchmark across
+/// 25%, 50%, 75%, 90%, 95%, 99%, and 99.9% occupancy, variable contiguous
+/// sizes, fragmented heaps, recovery latency, and 1/2/4/8 concurrent producers.
+/// Runs with warmup, 3 repetitions, independent 120s watchdog, and JSONL output.
+#[test]
+#[ignore]
+fn perf_audit_b_dynamic_allocator() {
+    if !run_with_watchdog(120) {
+        return;
+    }
+    let Some(_) = crate::host::host() else {
+        std::process::exit(77);
+    };
+    println!("=== M3C-2A Phase 4: Dynamic Descriptor Allocator Benchmark ===");
+
+    const BLOCK: u32 = 16;
+    let occ_permille: &[(u32, &str)] = &[
+        (250, "25%"),
+        (500, "50%"),
+        (750, "75%"),
+        (900, "90%"),
+        (950, "95%"),
+        (990, "99%"),
+        (999, "99.9%"),
+    ];
+
+    for &(permille, occ_label) in occ_permille {
+        for rep in 1..=REPS {
+            let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+            let host_heap = crate::descriptor::heap(heap_obj)
+                .host()
+                .expect("host view heap");
+            let cap = host_heap.dynamic_count();
+            let total_blocks = cap / BLOCK;
+
+            let mut blocks = Vec::with_capacity(total_blocks as usize);
+            for _ in 0..total_blocks {
+                blocks.push(host_heap.dynamic(BLOCK).expect("fill blocks"));
+            }
+            let mut kept = Vec::new();
+            for (i, slot_idx) in blocks.into_iter().enumerate() {
+                if (i % 1000) < (permille as usize) {
+                    kept.push((slot_idx, BLOCK));
+                } else {
+                    host_heap.release(slot_idx, BLOCK);
+                }
+            }
+
+            let sizes = [1u32, 4, 8, 16, 32, 64];
+            let mut active: Vec<(u32, u32)> = Vec::new();
+            for i in 0..30usize {
+                let n = sizes[i % sizes.len()];
+                if let Some(s) = host_heap.dynamic(n) {
+                    active.push((s, n));
+                }
+                if active.len() > 8 {
+                    let (old, old_n) = active.remove(0);
+                    host_heap.release(old, old_n);
+                }
+            }
+            for (s, n) in active.drain(..) {
+                host_heap.release(s, n);
+            }
+
+            let mut alloc_ns = Vec::with_capacity(300);
+            let mut refused = 0usize;
+            let mut succeeded = 0usize;
+            let wall_start = Instant::now();
+            for i in 0..300usize {
+                let n = sizes[i % sizes.len()];
+                if i % 3 == 0 && !active.is_empty() {
+                    let (old, old_n) = active.remove(0);
+                    host_heap.release(old, old_n);
+                }
+                let t0 = Instant::now();
+                let got = host_heap.dynamic(n);
+                alloc_ns.push(t0.elapsed().as_nanos() as u64);
+                match got {
+                    Some(s) => {
+                        succeeded += 1;
+                        active.push((s, n));
+                    }
+                    None => {
+                        refused += 1;
+                    }
+                }
+            }
+            let wall_s = wall_start.elapsed().as_secs_f64();
+            let ops_per_sec = 300.0 / wall_s.max(1e-9);
+            let refusal_pct = (refused as f64 / 300.0) * 100.0;
+
+            for (s, n) in active.drain(..) {
+                host_heap.release(s, n);
+            }
+            let mut released_run = 0u32;
+            while released_run < 64 {
+                let Some((s, n)) = kept.pop() else { break };
+                host_heap.release(s, n);
+                released_run += n;
+            }
+            let t_rec = Instant::now();
+            let recovered = host_heap.dynamic(64);
+            let rec_us = t_rec.elapsed().as_nanos() as f64 / 1_000.0;
+            if let Some(s) = recovered {
+                host_heap.release(s, 64);
+            }
+
+            record_stats(
+                "allocator_fragmented",
+                &format!("B.1_frag_occ={occ_label}"),
+                rep,
+                summarize(&mut alloc_ns),
+                &format!(
+                    ",\"occ\":\"{occ_label}\",\"ok\":{succeeded},\"refused\":{refused},\"refusal_pct\":{refusal_pct:.2},\"ops_per_sec\":{ops_per_sec:.1},\"recovery_us\":{rec_us:.3},\"recovered\":{}",
+                    recovered.is_some()
+                ),
+            );
+
+            for (s, n) in kept.drain(..) {
+                host_heap.release(s, n);
+            }
+            assert_eq!(host_heap.dynamic_free(), cap);
+            release_com(heap_obj);
+        }
+    }
+
+    for &(permille, occ_label) in &[(750u32, "75%"), (950, "95%"), (990, "99%"), (999, "99.9%")] {
+        for &threads in &[1usize, 2, 4, 8] {
+            for rep in 1..=REPS {
+                let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+                let host_heap = crate::descriptor::heap(heap_obj)
+                    .host()
+                    .expect("host view heap");
+                let cap = host_heap.dynamic_count();
+                let total_blocks = cap / BLOCK;
+                let mut blocks = Vec::with_capacity(total_blocks as usize);
+                for _ in 0..total_blocks {
+                    blocks.push(host_heap.dynamic(BLOCK).expect("conc fill"));
+                }
+                let mut kept = Vec::new();
+                for (i, slot_idx) in blocks.into_iter().enumerate() {
+                    if (i % 1000) < (permille as usize) {
+                        kept.push((slot_idx, BLOCK));
+                    } else {
+                        host_heap.release(slot_idx, BLOCK);
+                    }
+                }
+
+                const OPS_PER_THREAD: usize = 100;
+                let bar = Arc::new(Barrier::new(threads));
+                let heap_addr = heap_obj as usize;
+                let wall_start = Instant::now();
+                let mut handles = Vec::with_capacity(threads);
+                for tid in 0..threads {
+                    let bar = Arc::clone(&bar);
+                    handles.push(std::thread::spawn(move || {
+                        let h = crate::descriptor::heap(heap_addr as This)
+                            .host()
+                            .expect("heap");
+                        let sizes = [1u32, 4, 8, 16, 32];
+                        bar.wait();
+                        for i in 0..10usize {
+                            let n = sizes[(i + tid) % sizes.len()];
+                            if let Some(s) = h.dynamic(n) {
+                                h.release(s, n);
+                            }
+                        }
+                        bar.wait();
+                        let mut ns = Vec::with_capacity(OPS_PER_THREAD);
+                        let mut refused = 0usize;
+                        for i in 0..OPS_PER_THREAD {
+                            let n = sizes[(i + tid) % sizes.len()];
+                            let t0 = Instant::now();
+                            let got = h.dynamic(n);
+                            ns.push(t0.elapsed().as_nanos() as u64);
+                            if let Some(s) = got {
+                                h.release(s, n);
+                            } else {
+                                refused += 1;
+                            }
+                        }
+                        (ns, refused)
+                    }));
+                }
+                let mut all_ns = Vec::with_capacity(threads * OPS_PER_THREAD);
+                let mut total_refused = 0usize;
+                for jh in handles {
+                    let (ns, r) = jh.join().expect("conc thread");
+                    all_ns.extend(ns);
+                    total_refused += r;
+                }
+                let wall_s = wall_start.elapsed().as_secs_f64();
+                let total_ops = threads * OPS_PER_THREAD;
+                let ops_per_sec = total_ops as f64 / wall_s.max(1e-9);
+                let rate = (total_refused as f64 / total_ops as f64) * 100.0;
+                record_stats(
+                    "allocator_concurrent",
+                    &format!("B.2_conc_{threads}t_occ={occ_label}"),
+                    rep,
+                    summarize(&mut all_ns),
+                    &format!(
+                        ",\"threads\":{threads},\"occ\":\"{occ_label}\",\"refused\":{total_refused},\"refusal_pct\":{rate:.2},\"ops_per_sec\":{ops_per_sec:.1}"
+                    ),
+                );
+
+                for (s, n) in kept.drain(..) {
+                    host_heap.release(s, n);
+                }
+                assert_eq!(host_heap.dynamic_free(), cap);
+                release_com(heap_obj);
+            }
+        }
+    }
+}
