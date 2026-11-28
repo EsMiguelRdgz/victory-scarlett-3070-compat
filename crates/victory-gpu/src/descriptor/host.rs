@@ -113,6 +113,7 @@ impl Made {
 
 pub(crate) struct HostHeap {
     identity: u64,
+    gate: std::sync::Arc<crate::host::DescriptorGate>,
     lifetime: Option<std::sync::Arc<()>>,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
@@ -165,6 +166,13 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// Per-dynamic-slot `DescriptorGate::submit_epoch` recorded when allocated
+    /// (`u64::MAX` when free); proves no submission on this heap has occurred
+    /// since allocation (M3C-2S Req 1 & 2).
+    dynamic_alloc_epoch: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per-dynamic-slot fence value recorded on `release` if a fence was still
+    /// published on this heap at release time (0 when already confirmed idle).
+    dynamic_release_fence: Box<[std::sync::atomic::AtomicU64]>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1675,9 +1683,11 @@ impl HostHeap {
             .flatten();
         let placed = std::sync::Arc::<Mutex<Spans>>::default();
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let identity = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let h = HostHeap {
             lifetime: Some(Default::default()),
-            identity: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            identity,
+            gate: std::sync::Arc::new(crate::host::DescriptorGate::new(identity)),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -1700,6 +1710,8 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
+            dynamic_alloc_epoch: (0..extra).map(|_| std::sync::atomic::AtomicU64::new(u64::MAX)).collect(),
+            dynamic_release_fence: (0..extra).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1879,9 +1891,52 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
+        let alloc_epoch = self.gate.submit_epoch();
+        for slot in &self.dynamic_alloc_epoch[first..first + n] {
+            slot.store(alloc_epoch, std::sync::atomic::Ordering::Release);
+        }
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
+    }
+
+    /// The per-heap publication gate protecting live shader-visible descriptors
+    /// in this `HostHeap` (M3C-2S).
+    pub(crate) fn gate(&self) -> &std::sync::Arc<crate::host::DescriptorGate> {
+        &self.gate
+    }
+
+    /// Returns `true` ONLY when `index` is a currently-allocated dynamic slot
+    /// (`index >= self.count`) whose owning allocation occurred at the current
+    /// `submit_epoch` (no submission referencing this heap has happened since
+    /// allocation) AND whose prior release fence (if any) is confirmed complete.
+    /// Guest-region slots (`index < self.count`, including bindless-accessible
+    /// indices) and post-submission dynamic slots always return `false`.
+    #[inline]
+    pub(crate) fn is_exclusive_fresh_dynamic(&self, index: u32) -> bool {
+        let Some(d) = index.checked_sub(self.count) else {
+            return false;
+        };
+        let d = d as usize;
+        let Some(alloc_epoch) = self.dynamic_alloc_epoch.get(d) else {
+            return false;
+        };
+        if alloc_epoch.load(std::sync::atomic::Ordering::Acquire) != self.gate.submit_epoch() {
+            return false;
+        }
+        let rf = self.dynamic_release_fence[d].load(std::sync::atomic::Ordering::Acquire);
+        rf == 0 || crate::host::completed_direct_fence() >= rf
+    }
+
+    /// Acquires this heap's publication gate unless `index` is provably an
+    /// exclusive, unsubmitted fresh dynamic slot.
+    #[inline]
+    fn write_guard_for(&self, index: u32) -> Option<crate::host::DescriptorWriteGuard<'_>> {
+        if self.is_exclusive_fresh_dynamic(index) {
+            None
+        } else {
+            Some(self.gate.begin_write())
+        }
     }
 
     /// Records a live mirrored slot whose overwrite was deferred until
@@ -2283,7 +2338,7 @@ impl HostHeap {
     const WAITING_A_PASS: usize = 128;
 
     pub(crate) fn texture_views_remade(&self) -> usize {
-        let _write = crate::host::descriptor_write();
+        let _write = self.gate.begin_write();
         if self.sampler {
             return 0;
         }
@@ -2343,6 +2398,8 @@ impl HostHeap {
         let wait = *WAIT.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
         });
+        // Strict lock order (M3C-2S Req 6): acquire DescriptorGate BEFORE `self.made.lock(index)`.
+        let _write = self.gate.begin_write();
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
@@ -2362,7 +2419,7 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(index);
+        self.unmake_locked(index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -2401,7 +2458,7 @@ impl HostHeap {
     /// What slot `index` shows until the texture the record at `handle` views
     /// is shown. False: it shows it, or there is none.
     fn show_later(&self, index: u32, handle: u64) -> Option<u64> {
-        let _write = crate::host::descriptor_write();
+        let _write = self.gate.begin_write();
         use std::sync::atomic::Ordering::Relaxed;
         let (key, stale) = {
             let _made = self.made.lock(index);
@@ -2431,7 +2488,7 @@ impl HostHeap {
             }
             (key, stale)
         };
-        self.unmake_stale(index, stale);
+        self.unmake_stale_locked(index, stale);
         Some(key)
     }
 
@@ -2559,7 +2616,7 @@ impl HostHeap {
     /// bake upload has completed on the GPU, updating `Spans`/stride tracking
     /// without re-queuing the slot in `TextureQueue`.
     pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64) -> bool {
-        let _write = crate::host::descriptor_write();
+        let _write = self.gate.begin_write();
         if index >= self.count || key == 0 {
             return false;
         }
@@ -2586,14 +2643,14 @@ impl HostHeap {
                 (false, stale)
             }
         };
-        self.unmake_stale(index, stale);
+        self.unmake_stale_locked(index, stale);
         published
     }
 
     /// Makes the slots whose new view's upload has run
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
-        let _write = crate::host::descriptor_write();
+        let _write = self.gate.begin_write();
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
@@ -2683,9 +2740,9 @@ impl HostHeap {
     }
 
     /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held. Under its lock ([`Made`]).
-    fn unmake(&self, index: u32) {
-        let _write = crate::host::descriptor_write();
+    /// made: a null view of the kind it held. Caller MUST already hold
+    /// `self.gate.begin_write()` AND `self.made.lock(index)` (M3C-2S Req 6).
+    fn unmake_locked(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
             return;
@@ -2706,16 +2763,16 @@ impl HostHeap {
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
-    /// what they were made from then, become null. None of their locks is
-    /// held here; one made from another record meanwhile is left as it is.
-    fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
+    /// what they were made from then, become null. Caller MUST already hold
+    /// `self.gate.begin_write()` and MUST NOT hold any `self.made` lock.
+    fn unmake_stale_locked(&self, index: u32, stale: Vec<(u32, u64)>) {
         for (slot, key) in stale {
             if slot == index || key == 0 {
                 continue;
             }
             let _made = self.made.lock(slot);
             if self.made.get(slot) == Some(key) {
-                self.unmake(slot);
+                self.unmake_locked(slot);
             }
         }
     }
@@ -2938,6 +2995,14 @@ impl HostHeap {
             let mut allocator = self.next.lock().unwrap_or_else(|e| e.into_inner());
             let end = at.saturating_add(n).min(self.dynamic) as usize;
             let Some(slots) = allocator.1.get_mut(at as usize..end) else { return };
+            let pending_fence = {
+                let pf = self.gate.published_fence();
+                if pf != 0 && crate::host::completed_direct_fence() < pf {
+                    pf
+                } else {
+                    0
+                }
+            };
             let mut given = 0;
             for (offset, taken) in slots.iter_mut().enumerate() {
                 if *taken {
@@ -2945,6 +3010,9 @@ impl HostHeap {
                     if let Some(resource) = owner.take() {
                         detached.push(resource);
                     }
+                    let dyn_idx = at as usize + offset;
+                    self.dynamic_alloc_epoch[dyn_idx].store(u64::MAX, std::sync::atomic::Ordering::Release);
+                    self.dynamic_release_fence[dyn_idx].store(pending_fence, std::sync::atomic::Ordering::Release);
                     *taken = false;
                     given += 1;
                 }
@@ -2960,7 +3028,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let _write = crate::host::descriptor_write();
+        let _write = self.write_guard_for(index);
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
             null_for(view, self.at(index));
@@ -2996,7 +3064,17 @@ impl HostHeap {
     }
 
     fn make_listed_in(&self, recording: u64, words: [u32; 3], index: u32, mut batch: Option<&mut CopyBatch>) -> Option<Listed> {
-        let _write = crate::host::descriptor_write();
+        let immediate = batch.as_deref().is_none_or(|b| b.now);
+        let _write = if immediate {
+            self.write_guard_for(index)
+        } else {
+            if let Some(b) = batch.as_deref_mut()
+                && !self.is_exclusive_fresh_dynamic(index)
+            {
+                b.needs_gate = true;
+            }
+            None
+        };
         if self.sampler {
             return None;
         }
@@ -3095,7 +3173,13 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
-        let _write = crate::host::descriptor_write();
+        let _write = self.write_guard_for(index);
+        self.make_null_locked(index);
+    }
+
+    /// Inner `make_null` when caller already holds `self.gate.begin_write()`
+    /// (prevents nested writer admission from `HostHeap::mirror`).
+    fn make_null_locked(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -3165,7 +3249,7 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let _write = crate::host::descriptor_write();
+        let _write = self.write_guard_for(index);
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3196,7 +3280,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
-        let _write = crate::host::descriptor_write();
+        let _write = self.write_guard_for(index);
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
@@ -3209,7 +3293,7 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let _write = crate::host::descriptor_write();
+        let _write = self.write_guard_for(index);
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -3243,7 +3327,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
-        let _write = crate::host::descriptor_write();
+        let _write = self.write_guard_for(index);
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -3290,7 +3374,7 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
-        let _write = crate::host::descriptor_write();
+        let _write = self.write_guard_for(index);
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -3479,7 +3563,7 @@ impl HostHeap {
         }
         #[cfg(test)]
         if let Some(wait) = BEFORE_MIRROR_WRITE.take() { wait(); }
-        let _write = crate::host::descriptor_write();
+        let _write = self.gate.begin_write();
         let held = self.made.lock(index);
         // A second producer may already have published a newer record while
         // this one waited. Resolve the current bytes under the slot lock.
@@ -3493,7 +3577,7 @@ impl HostHeap {
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                self.make_null(index);
+                self.make_null_locked(index);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -3531,7 +3615,7 @@ impl HostHeap {
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
-                    self.unmake_stale(index, stale);
+                    self.unmake_stale_locked(index, stale);
                     return Some(view);
                 }
                 // And of another texture that can stand for it
@@ -3542,7 +3626,7 @@ impl HostHeap {
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
-                        self.unmake_stale(index, stale);
+                        self.unmake_stale_locked(index, stale);
                         return Some(view);
                     }
                 }
@@ -3568,7 +3652,7 @@ impl HostHeap {
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
-            self.unmake_stale(index, stale);
+            self.unmake_stale_locked(index, stale);
         }
         Some(view)
     }
@@ -6259,6 +6343,9 @@ pub(crate) struct CopyBatch {
     /// (Fox T, `VICTORY_LIST_HOLD=1`) The copies done at once, one by one,
     /// as without a batch: only the holds go to the list.
     pub(crate) now: bool,
+    /// True if any queued destination slot was not provably an exclusive fresh
+    /// dynamic slot and therefore requires `HostHeap::gate` on flush.
+    needs_gate: bool,
 }
 
 /// `VICTORY_LIST_HOLD=1` (default off): the half of [`list_batch`] that holds
@@ -6282,11 +6369,13 @@ pub(crate) static LIST_FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 /// The copies of `batch`, in one call: destinations that follow each other
 /// as one range, sources one descriptor each.
-pub(crate) fn flush_copies(batch: &mut CopyBatch) {
+pub(crate) fn flush_copies(host_heap: &HostHeap, batch: &mut CopyBatch) {
     if batch.copies.is_empty() {
+        batch.needs_gate = false;
         return;
     }
-    let _write = crate::host::descriptor_write();
+    let _write = batch.needs_gate.then(|| host_heap.gate.begin_write());
+    batch.needs_gate = false;
     let Some(host) = host() else { return };
     static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     // SAFETY: a plain query.
@@ -6470,7 +6559,7 @@ mod bake_flip_tests {
         }
         let allocation_time = started.elapsed();
         let started = Instant::now();
-        for _ in 0..10000 { drop(crate::host::descriptor_write()); }
+        for _ in 0..10000 { drop(heap.gate.begin_write()); }
         eprintln!("descriptor cost sample: 1000 release/reacquire pairs {:?}, 10000 uncontended writer admissions {:?}", allocation_time, started.elapsed());
     }
 

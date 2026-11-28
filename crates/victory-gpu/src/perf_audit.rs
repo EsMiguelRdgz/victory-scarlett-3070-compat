@@ -451,6 +451,7 @@ fn perf_audit_a_shader_descriptor_reads() {
 
     // Record a closed compute HostList that binds `host_heap_a.heap` and reads `srv_slot_a`.
     let list = host.new_list().expect("compute host list");
+    list.note_descriptor_gate(host_heap_a.gate());
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(host_heap_a.heap.clone())]);
         list.list.SetComputeRootSignature(&root);

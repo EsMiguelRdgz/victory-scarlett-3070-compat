@@ -2695,6 +2695,7 @@ impl State {
                 );
                 return false;
             };
+            list.note_descriptor_gate(host_heap.gate());
             if is_sampler {
                 sampler_heap = Some(host_heap.heap.clone());
             } else {
@@ -5555,7 +5556,7 @@ impl State {
                 }
             }
             if batching {
-                crate::descriptor::host::flush_copies(&mut batch);
+                crate::descriptor::host::flush_copies(host, &mut batch);
                 for resource in batch.keep.drain(..) {
                     list.keep(&resource);
                 }
