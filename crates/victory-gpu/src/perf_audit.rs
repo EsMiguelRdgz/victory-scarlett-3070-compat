@@ -979,6 +979,166 @@ fn shader_descriptor_boundary_numerical_readback() {
     release_com(other);
 }
 
+#[test]
+fn dynamic_allocator_warp_shader_reads_new_value_after_valid_reuse() {
+    if std::env::var_os("SCARLETT_REUSE_NUMERICAL_CHILD").is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+            .env("SCARLETT_REUSE_NUMERICAL_CHILD", "1")
+            .env("SCARLETT_REPLAY_FIXTURE", "1")
+            .env("VICTORY_LATE_WAIT", "1")
+            .env("VICTORY_RELAY", "0")
+            .env("VICTORY_D3D12_WARP", "1")
+            .spawn()
+            .expect("spawn reuse numerical shader child");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                if status.code() == Some(77) {
+                    eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+                    return;
+                }
+                assert!(status.success(), "reuse numerical shader child exited {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("WATCHDOG TIMEOUT (30s) in dynamic_allocator_warp_shader_reads_new_value_after_valid_reuse");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let Some(host) = crate::host::host() else {
+        std::process::exit(77);
+    };
+    let (root, pso) = build_descriptor_read_pso(&host.device);
+    let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+    let sampler_obj = crate::descriptor::test_shader_visible_heap(true, 8);
+    let host_heap = crate::descriptor::heap(heap_obj).host().expect("view heap");
+    let sampler_heap = crate::descriptor::heap(sampler_obj).host().expect("sampler heap");
+
+    let (buf_a, ptr_a) = host.upload_buffer(256).expect("buf A");
+    let (buf_b, ptr_b) = host.upload_buffer(256).expect("buf B");
+    unsafe {
+        ptr_a.cast::<u32>().write(0xCAFE_0001);
+        ptr_b.cast::<u32>().write(0xBEEF_0002);
+    }
+    let uav_buf: ID3D12Resource = unsafe {
+        let mut r: Option<ID3D12Resource> = None;
+        host.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut r,
+            )
+            .expect("uav buf");
+        r.unwrap()
+    };
+    let readback = host.read_back_buffer(256).expect("readback");
+    let uav_gpu = unsafe { uav_buf.GetGPUVirtualAddress() };
+
+    let dispatch_and_read = |slot: u32, buf: &ID3D12Resource| -> u32 {
+        host_heap.raw_at(slot, buf, 0, 256);
+        let list = host.new_list().expect("new list");
+        list.note_descriptor_gate(host_heap.gate());
+        list.note_descriptor_gate(sampler_heap.gate());
+        unsafe {
+            list.list
+                .SetDescriptorHeaps(&[Some(host_heap.heap.clone()), Some(sampler_heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list
+                .SetComputeRootDescriptorTable(0, host_heap.gpu_handle(slot));
+            list.list.SetComputeRootUnorderedAccessView(1, uav_gpu);
+            list.list.Dispatch(1, 1, 1);
+            let to_copy = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&uav_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.list.ResourceBarrier(&[to_copy]);
+            list.list.CopyBufferRegion(&readback, 0, &uav_buf, 0, 4);
+            let to_uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&uav_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+            };
+            list.list.ResourceBarrier(&[to_uav]);
+        }
+        list.close();
+        host.execute(&[&list]);
+        unsafe {
+            let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped)).expect("map readback");
+            let val = mapped.cast::<u32>().read();
+            readback.Unmap(0, None);
+            val
+        }
+    };
+
+    // Pin a sentinel block after `slot_a` so releasing `slot_a` creates a 1-slot
+    // best-fit hole that MUST be reused by the next `dynamic(1)`.
+    let slot_a = host_heap.dynamic(1).expect("slot A");
+    let sentinel = host_heap.dynamic(4).expect("sentinel");
+    let val1 = dispatch_and_read(slot_a, &buf_a);
+    assert_eq!(val1, 0xCAFE_0001, "first dispatch must read buf_a");
+
+    // Release `slot_a` after confirmed GPU completion and reallocate.
+    host_heap.release(slot_a, 1);
+    let slot_reused = host_heap.dynamic(1).expect("reused slot");
+    assert_eq!(
+        slot_reused, slot_a,
+        "best-fit allocator must deterministically reuse the released 1-slot hole"
+    );
+
+    let val2 = dispatch_and_read(slot_reused, &buf_b);
+    assert_eq!(
+        val2, 0xBEEF_0002,
+        "after retirement and valid reuse of the same dynamic slot, WARP shader must read buf_b"
+    );
+
+    host_heap.release(slot_reused, 1);
+    host_heap.release(sentinel, 4);
+    assert_eq!(host_heap.dynamic_free(), host_heap.dynamic_count());
+    release_com(heap_obj);
+    release_com(sampler_obj);
+}
+
 /// Phase 4 (M3C-2A): Dynamic descriptor allocator benchmark across
 /// 25%, 50%, 75%, 90%, 95%, 99%, and 99.9% occupancy, variable contiguous
 /// sizes, fragmented heaps, recovery latency, and 1/2/4/8 concurrent producers.

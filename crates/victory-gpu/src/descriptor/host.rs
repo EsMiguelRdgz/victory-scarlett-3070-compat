@@ -7023,4 +7023,329 @@ mod format_view_tests {
             "HostHeap::new must return None when fill_null fails instead of exposing uninitialized descriptor memory"
         );
     }
+
+    #[test]
+    fn dynamic_range_allocator_matches_reference_model_under_randomized_ops() {
+        fn next_u64(state: &mut u64) -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        }
+
+        fn oracle_stats(taken: &[bool]) -> (u32, u32) {
+            let mut free = 0u32;
+            let mut run = 0u32;
+            let mut best = 0u32;
+            for &t in taken {
+                if t {
+                    run = 0;
+                } else {
+                    free += 1;
+                    run += 1;
+                    if run > best {
+                        best = run;
+                    }
+                }
+            }
+            (free, best)
+        }
+
+        fn assert_tree_invariants(alloc: &super::DynamicRangeAllocator, taken: &[bool]) {
+            let (oracle_free, oracle_best) = oracle_stats(taken);
+            assert_eq!(alloc.free(), oracle_free, "free count mismatch");
+            assert_eq!(alloc.largest_free(), oracle_best, "largest free mismatch");
+            assert_eq!(
+                alloc.by_start.len(),
+                alloc.by_size.len(),
+                "by_start and by_size cardinality diverged"
+            );
+            let mut prev_end: Option<u32> = None;
+            let mut sum = 0u32;
+            for (&s, &l) in &alloc.by_start {
+                assert!(l > 0, "zero-length free range at {s}");
+                assert!(s + l <= alloc.capacity, "free range {s}+{l} exceeds capacity");
+                assert!(
+                    alloc.by_size.contains(&(l, s)),
+                    "by_size missing ({l}, {s})"
+                );
+                if let Some(pe) = prev_end {
+                    assert!(pe < s, "uncoalesced or overlapping free ranges: prev_end={pe}, next={s}");
+                }
+                for slot in s..s + l {
+                    assert!(!taken[slot as usize], "free range covers allocated slot {slot}");
+                }
+                prev_end = Some(s + l);
+                sum += l;
+            }
+            assert_eq!(sum, oracle_free, "sum of free ranges != oracle_free");
+        }
+
+        for &(seed, cap) in &[
+            (0x5CA8_1E77_0000_0001u64, 64u32),
+            (0x5CA8_1E77_0000_0002u64, 513u32),
+            (0x5CA8_1E77_0000_0003u64, 2048u32),
+        ] {
+            let mut rng = seed;
+            let mut alloc = super::DynamicRangeAllocator::new(cap);
+            let mut taken = vec![false; cap as usize];
+            let mut live: Vec<(u32, u32)> = Vec::new();
+            let mut recently_freed: Vec<(u32, u32)> = Vec::new();
+
+            // Oversized and zero requests must fail cleanly.
+            assert_eq!(alloc.alloc(0), None);
+            assert_eq!(alloc.alloc(cap + 1), None);
+            assert_tree_invariants(&alloc, &taken);
+
+            for step in 0..8_000u32 {
+                let op = (next_u64(&mut rng) % 100) as u32;
+                if op < 55 {
+                    // Allocate variable size (including occasional large & oversized).
+                    let req = match next_u64(&mut rng) % 10 {
+                        0 => 1,
+                        1..=3 => ((next_u64(&mut rng) % 8) + 1) as u32,
+                        4..=6 => ((next_u64(&mut rng) % 32) + 1) as u32,
+                        7..=8 => ((next_u64(&mut rng) % 64) + 1) as u32,
+                        _ => cap + 1,
+                    };
+                    let (_, oracle_best) = oracle_stats(&taken);
+                    let got = alloc.alloc(req);
+                    if req > cap || req > oracle_best {
+                        assert_eq!(got, None, "seed={seed:#x} step={step}: unexpected alloc({req})");
+                    } else {
+                        let start = got.expect("zero false refusals invariant violated");
+                        assert!(start + req <= cap);
+                        for slot in start..start + req {
+                            assert!(
+                                !taken[slot as usize],
+                                "seed={seed:#x} step={step}: overlapping allocation at slot {slot}"
+                            );
+                            taken[slot as usize] = true;
+                        }
+                        live.push((start, req));
+                    }
+                } else if op < 85 && !live.is_empty() {
+                    // Normal release of a live allocation.
+                    let idx = (next_u64(&mut rng) as usize) % live.len();
+                    let (start, len) = live.swap_remove(idx);
+                    let mut detached_slots = 0u32;
+                    let given = alloc.release_and_detach(start, start + len, |a, b| {
+                        for s in a..b {
+                            assert!(taken[s as usize], "detach callback hit free slot {s}");
+                            taken[s as usize] = false;
+                            detached_slots += 1;
+                        }
+                    });
+                    assert_eq!(given, len);
+                    assert_eq!(detached_slots, len);
+                    if recently_freed.len() < 32 {
+                        recently_freed.push((start, len));
+                    }
+                } else if op < 93 && !recently_freed.is_empty() {
+                    // Duplicate release must be a safe no-op (or only free re-allocated sub-ranges).
+                    let idx = (next_u64(&mut rng) as usize) % recently_freed.len();
+                    let (start, len) = recently_freed[idx];
+                    let mut expected = 0u32;
+                    for s in start..(start + len).min(cap) {
+                        if taken[s as usize] {
+                            expected += 1;
+                        }
+                    }
+                    let mut detached_slots = 0u32;
+                    let given = alloc.release_and_detach(start, start.saturating_add(len), |a, b| {
+                        for s in a..b {
+                            assert!(taken[s as usize], "duplicate release detached free slot {s}");
+                            taken[s as usize] = false;
+                            detached_slots += 1;
+                        }
+                    });
+                    assert_eq!(given, expected);
+                    assert_eq!(detached_slots, expected);
+                    // Remove any live entries whose slots were touched by the overlapping release.
+                    live.retain(|&(s, l)| (s..s + l).all(|k| taken[k as usize]));
+                } else {
+                    // Invalid / out-of-bounds / partial release.
+                    let start = (next_u64(&mut rng) % u64::from(cap + 16)) as u32;
+                    let len = (next_u64(&mut rng) % 32) as u32;
+                    let end = start.saturating_add(len);
+                    let clamped_end = end.min(cap);
+                    let mut expected = 0u32;
+                    if start < clamped_end {
+                        for s in start..clamped_end {
+                            if taken[s as usize] {
+                                expected += 1;
+                            }
+                        }
+                    }
+                    let mut detached_slots = 0u32;
+                    let given = alloc.release_and_detach(start, end, |a, b| {
+                        for s in a..b {
+                            assert!(taken[s as usize], "partial release detached free slot {s}");
+                            taken[s as usize] = false;
+                            detached_slots += 1;
+                        }
+                    });
+                    assert_eq!(given, expected);
+                    assert_eq!(detached_slots, expected);
+                    if given > 0 {
+                        live.retain(|&(s, l)| (s..s + l).all(|k| taken[k as usize]));
+                    }
+                }
+                if step % 32 == 0 {
+                    assert_tree_invariants(&alloc, &taken);
+                }
+            }
+
+            // Full recovery check.
+            let _ = alloc.release_and_detach(0, cap, |a, b| {
+                for s in a..b {
+                    taken[s as usize] = false;
+                }
+            });
+            assert_tree_invariants(&alloc, &taken);
+            assert_eq!(alloc.free(), cap);
+            assert_eq!(alloc.largest_free(), cap);
+            assert_eq!(alloc.free_ranges(), 1);
+        }
+    }
+
+    #[test]
+    fn dynamic_allocator_concurrent_stress_no_overlap_and_exact_recovery() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(heap) = super::HostHeap::new(false, 64) else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let heap = Arc::new(heap);
+        let cap = heap.dynamic_count();
+        let base = heap.count();
+        let ownership: Arc<Vec<AtomicBool>> = Arc::new((0..cap).map(|_| AtomicBool::new(false)).collect());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for tid in 0..8u32 {
+            let h = heap.clone();
+            let own = ownership.clone();
+            let b = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                let sizes = [1u32, 2, 4, 8, 16, 32];
+                let mut held: Vec<(u32, u32)> = Vec::new();
+                b.wait();
+                for iter in 0..1_500usize {
+                    let sz = sizes[(iter + tid as usize) % sizes.len()];
+                    if let Some(first) = h.dynamic(sz) {
+                        assert!(first >= base && first + sz <= base + cap);
+                        let rel = first - base;
+                        for s in rel..rel + sz {
+                            let prev = own[s as usize].swap(true, Ordering::AcqRel);
+                            assert!(!prev, "CONCURRENT OVERLAP detected at dynamic slot {s}");
+                        }
+                        held.push((first, sz));
+                    }
+                    if held.len() >= 6 || (iter % 3 == 0 && !held.is_empty()) {
+                        let (first, sz) = held.remove(0);
+                        let rel = first - base;
+                        for s in rel..rel + sz {
+                            let prev = own[s as usize].swap(false, Ordering::AcqRel);
+                            assert!(prev, "released slot {s} was not owned");
+                        }
+                        h.release(first, sz);
+                    }
+                }
+                for (first, sz) in held {
+                    let rel = first - base;
+                    for s in rel..rel + sz {
+                        assert!(own[s as usize].swap(false, Ordering::AcqRel));
+                    }
+                    h.release(first, sz);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let tel = heap.dynamic_telemetry();
+        assert_eq!(tel.free, cap);
+        assert_eq!(tel.used, 0);
+        assert_eq!(tel.largest_available, cap);
+        assert_eq!(tel.free_ranges, 1);
+        assert_eq!(tel.fragmentation_bps, 0);
+        assert!(tel.peak_used > 0);
+    }
+
+    #[test]
+    fn dynamic_allocator_telemetry_and_closed_recording_retention() {
+        let Some(_) = super::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+        let heap = crate::descriptor::heap(heap_obj);
+        let host_heap = heap.host().expect("WARP host heap");
+        let cap = host_heap.dynamic_count();
+
+        // Trigger oversized refusal and verify refusal counter.
+        assert!(host_heap.dynamic(cap + 1).is_none());
+        let t0 = host_heap.dynamic_telemetry();
+        assert_eq!(t0.refusals, 1);
+        assert_eq!(t0.largest_available, cap);
+        assert_eq!(t0.fragmentation_bps, 0);
+
+        // Fragment into two substantial free ranges (~50% fragmentation) and verify telemetry.
+        let half = cap / 2;
+        let a = host_heap.dynamic(half).unwrap();
+        let b = host_heap.dynamic(16).unwrap();
+        let c = host_heap.dynamic(16).unwrap();
+        host_heap.release(a, half);
+        let t_frag = host_heap.dynamic_telemetry();
+        assert_eq!(t_frag.free_ranges, 2);
+        assert_eq!(t_frag.used, 32);
+        assert_eq!(t_frag.peak_used, half + 32);
+        assert!(t_frag.fragmentation_bps >= 4_000, "expected ~50% fragmentation, got {}", t_frag.fragmentation_bps);
+
+        // Track (b, 16) and (c, 16) on a guest command list, close it, and verify
+        // closed-recording retention telemetry increases and drops back on Reset.
+        let alloc = crate::list::test_create_allocator();
+        let list = crate::list::test_create_list(alloc);
+        crate::list::test_track_list_dynamic(list, heap.id(), b, 16);
+        crate::list::test_track_list_dynamic(list, heap.id(), c, 16);
+
+        let before = super::closed_retention_telemetry();
+        // Close the list via its COM vtable (ID3D12GraphicsCommandList::Close = slot 9).
+        unsafe {
+            let vtbl = *(list as *const *const usize);
+            let close_fn: extern "system" fn(crate::object::This) -> crate::object::HRESULT =
+                std::mem::transmute(*vtbl.add(9));
+            assert_eq!(close_fn(list), crate::object::S_OK);
+        }
+        let while_closed = super::closed_retention_telemetry();
+        assert!(
+            while_closed.retained_ranges >= before.retained_ranges + 2,
+            "closed retention ranges did not increase: before={before:?} closed={while_closed:?}"
+        );
+        assert!(
+            while_closed.retained_slots >= before.retained_slots + 32,
+            "closed retention slots did not increase: before={before:?} closed={while_closed:?}"
+        );
+
+        // Reset the list (slot 10) and verify slots are reclaimed and telemetry drops back.
+        unsafe {
+            let vtbl = *(list as *const *const usize);
+            let reset_fn: extern "system" fn(
+                crate::object::This,
+                crate::object::This,
+                crate::object::This,
+            ) -> crate::object::HRESULT = std::mem::transmute(*vtbl.add(10));
+            assert_eq!(reset_fn(list, alloc, std::ptr::null()), crate::object::S_OK);
+        }
+        let after = super::closed_retention_telemetry();
+        assert_eq!(after.retained_slots, before.retained_slots);
+        assert!(after.reclaim_count > before.reclaim_count);
+        let t_end = host_heap.dynamic_telemetry();
+        assert_eq!(t_end.free, cap);
+        assert_eq!(t_end.largest_available, cap);
+        assert_eq!(t_end.free_ranges, 1);
+    }
 }
