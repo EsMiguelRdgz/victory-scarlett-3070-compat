@@ -724,3 +724,169 @@ fn perf_audit_c_recording_lifetime() {
     release_com(allocator);
     release_com(heap_obj);
 }
+
+/// Phase 3 (Non-ignored numerical WARP regression): Verifies that a real
+/// `cs_5_1` compute shader reading a shader-visible `HostHeap` SRV observes
+/// exact old and new descriptor contents (`0xCAFE_0001` then `0xBEEF_0002`)
+/// across execution boundaries while 2 concurrent producers hammer an
+/// unrelated heap, under a 30s child watchdog.
+#[test]
+fn shader_descriptor_boundary_numerical_readback() {
+    if std::env::var_os("SCARLETT_NUMERICAL_CHILD").is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+            .env("SCARLETT_NUMERICAL_CHILD", "1")
+            .env("VICTORY_D3D12_WARP", "1")
+            .spawn()
+            .expect("spawn numerical shader child");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                if status.code() == Some(77) {
+                    eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+                    return;
+                }
+                assert!(status.success(), "numerical shader child exited {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("WATCHDOG TIMEOUT (30s) in shader_descriptor_boundary_numerical_readback");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let Some(host) = crate::host::host() else {
+        std::process::exit(77);
+    };
+    let (root, pso) = build_descriptor_read_pso(&host.device);
+    let heap_a_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+    let heap_b_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+    let host_heap_a = crate::descriptor::heap(heap_a_obj).host().expect("heap A");
+    let host_heap_b = crate::descriptor::heap(heap_b_obj).host().expect("heap B");
+    let srv_slot_a = host_heap_a.dynamic(1).expect("srv slot A");
+    let (buf_a, ptr_a) = host.upload_buffer(256).expect("buf A");
+    let (buf_b, ptr_b) = host.upload_buffer(256).expect("buf B");
+    unsafe {
+        ptr_a.cast::<u32>().write(0xCAFE_0001);
+        ptr_b.cast::<u32>().write(0xBEEF_0002);
+    }
+    let uav_buf: ID3D12Resource = unsafe {
+        let mut r: Option<ID3D12Resource> = None;
+        host.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut r,
+            )
+            .expect("uav buf");
+        r.unwrap()
+    };
+    let readback = host.read_back_buffer(256).expect("readback");
+    let uav_gpu = unsafe { uav_buf.GetGPUVirtualAddress() };
+    let list = host.new_list().expect("list");
+    list.note_descriptor_gate(host_heap_a.gate());
+    unsafe {
+        list.list.SetDescriptorHeaps(&[Some(host_heap_a.heap.clone())]);
+        list.list.SetComputeRootSignature(&root);
+        list.list.SetPipelineState(&pso);
+        list.list
+            .SetComputeRootDescriptorTable(0, host_heap_a.gpu_handle(srv_slot_a));
+        list.list.SetComputeRootUnorderedAccessView(1, uav_gpu);
+        list.list.Dispatch(1, 1, 1);
+        let to_copy = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(&uav_buf),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        list.list.ResourceBarrier(&[to_copy]);
+        list.list.CopyBufferRegion(&readback, 0, &uav_buf, 0, 4);
+        let to_uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(&uav_buf),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                }),
+            },
+        };
+        list.list.ResourceBarrier(&[to_uav]);
+    }
+    list.close();
+    let read_u32 = || -> u32 {
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe {
+            readback.Map(0, None, Some(&mut ptr)).unwrap();
+            let v = ptr.cast::<u32>().read();
+            readback.Unmap(0, None);
+            v
+        }
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let heap_b_addr = heap_b_obj as usize;
+    let slot_b1 = host_heap_b.dynamic(1).unwrap();
+    let slot_b2 = host_heap_b.dynamic(1).unwrap();
+    let mut producers = Vec::new();
+    for s in [slot_b1, slot_b2] {
+        let stop = Arc::clone(&stop);
+        producers.push(std::thread::spawn(move || {
+            let h = crate::descriptor::heap(heap_b_addr as This).host().unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                h.null_raw_at(s);
+            }
+        }));
+    }
+
+    for i in 0..10usize {
+        let (buf, want) = if i % 2 == 0 {
+            (&buf_a, 0xCAFE_0001u32)
+        } else {
+            (&buf_b, 0xBEEF_0002u32)
+        };
+        host_heap_a.raw_at(srv_slot_a, buf, 0, 16);
+        host.execute(&[&list]);
+        assert_eq!(read_u32(), want, "numerical mismatch on boundary {i}");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for p in producers {
+        p.join().unwrap();
+    }
+    host_heap_b.release(slot_b1, 1);
+    host_heap_b.release(slot_b2, 1);
+    host_heap_a.release(srv_slot_a, 1);
+    release_com(heap_a_obj);
+    release_com(heap_b_obj);
+}

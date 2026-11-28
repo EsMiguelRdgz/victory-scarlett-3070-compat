@@ -6563,6 +6563,62 @@ mod bake_flip_tests {
         eprintln!("descriptor cost sample: 1000 release/reacquire pairs {:?}, 10000 uncontended writer admissions {:?}", allocation_time, started.elapsed());
     }
 
+    /// M3C-2S Req 1 & 2: Fresh exclusive dynamic slots are provably isolated
+    /// from prior GPU submissions until a submission referencing this heap
+    /// advances `submit_epoch`; guest-region (bindless-accessible) slots and
+    /// post-submission dynamic slots are never exempt.
+    #[test]
+    fn fresh_exclusive_dynamic_slot_isolated_until_submission_then_gated() {
+        let Some(_) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let heap = HostHeap::new(false, 64).expect("host view heap");
+        assert!(
+            !heap.is_exclusive_fresh_dynamic(0),
+            "guest-region bindless-accessible slot 0 must never be exempt"
+        );
+        let slot = heap.dynamic(1).expect("fresh dynamic slot");
+        assert!(
+            heap.is_exclusive_fresh_dynamic(slot),
+            "freshly allocated dynamic slot must be provably isolated before submission"
+        );
+        // Writing to a fresh exclusive dynamic slot succeeds without gate admission.
+        heap.null_raw_at(slot);
+
+        // Once a submission referencing this heap advances `submit_epoch`, the
+        // same dynamic slot is no longer fresh and must take the publication gate.
+        heap.gate.test_bump_epoch();
+        assert!(
+            !heap.is_exclusive_fresh_dynamic(slot),
+            "post-submission dynamic slot must not be exempt from publication gate"
+        );
+        heap.release(slot, 1);
+    }
+
+    /// M3C-2S Req 6: Nested publication paths (`mirror` -> `make_null_locked`,
+    /// `texture_slot_gone` -> `unmake_locked`) execute cleanly without nested
+    /// `DescriptorGate::begin_write` re-entry or lock-order inversion.
+    #[test]
+    fn nested_publication_paths_have_no_reentrant_admission_or_lock_inversion() {
+        let Some(_) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let heap = HostHeap::new(false, 64).expect("host view heap");
+        // Seed a fake made key on slot 3, then run `mirror` on zeroed bytes
+        // (exercises `mirror` -> `make_null_locked`) and `texture_slot_gone`
+        // (exercises `DescriptorGate` -> `made.lock` -> `unmake_locked`).
+        let zeroed = [0u64; 4];
+        heap.made.set(3, 0x0000_0001_0000_0001);
+        assert!(heap.mirror(3, zeroed.as_ptr() as u64, false).is_none());
+        assert_eq!(heap.made.get(3), Some(0));
+
+        heap.made.set(4, 0x0000_0001_0000_0002);
+        // `texture_slot_gone` acquires `self.gate.begin_write()` BEFORE `self.made.lock(4)`.
+        let _ = heap.texture_slot_gone(4);
+    }
+
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
         let heap = 0xdead_beefu64;

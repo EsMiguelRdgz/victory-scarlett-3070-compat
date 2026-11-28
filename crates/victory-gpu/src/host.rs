@@ -1495,6 +1495,11 @@ impl DescriptorGate {
         self.submit_epoch.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_bump_epoch(&self) {
+        self.submit_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(crate) fn published_fence(&self) -> u64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).fence_point
     }
@@ -12633,6 +12638,164 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         observed.recv_timeout(Duration::from_secs(2)).unwrap();
         producer.join().unwrap();
         std::process::exit(73)
+    }
+
+    #[test]
+    fn unrelated_heap_gate_never_blocks_on_other_heap_fence_or_drain() {
+        use std::sync::{Arc, mpsc::channel};
+        use std::time::Duration;
+        let gate_a = Arc::new(super::DescriptorGate::new(101));
+        let gate_b = Arc::new(super::DescriptorGate::new(102));
+
+        // Hold an active producer on gate A and start a draining sender on gate A.
+        let prod_a = gate_a.begin_write();
+        let (sent_a, rx_a) = channel();
+        let ga = Arc::clone(&gate_a);
+        let sender_a = std::thread::spawn(move || {
+            super::send_with_descriptor_gates(&[ga], 999_999, || {
+                sent_a.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        // Give sender_a time to enter waiting_senders > 0 on gate A.
+        std::thread::sleep(Duration::from_millis(15));
+
+        // Unrelated gate B must admit writers immediately without blocking on gate A.
+        let (done_b, rx_b) = channel();
+        let gb = Arc::clone(&gate_b);
+        let prod_b = std::thread::spawn(move || {
+            let _g = gb.begin_write();
+            done_b.send(()).unwrap();
+        });
+        rx_b.recv_timeout(Duration::from_secs(1))
+            .expect("unrelated heap gate B must not block on gate A");
+        prod_b.join().unwrap();
+
+        drop(prod_a);
+        rx_a.recv_timeout(Duration::from_secs(2)).unwrap();
+        sender_a.join().unwrap();
+    }
+
+    #[test]
+    fn multi_heap_submission_drains_in_canonical_order_without_deadlock() {
+        use std::sync::{Arc, Barrier};
+        let Some(host) = super::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let gate_1 = Arc::new(super::DescriptorGate::new(201));
+        let gate_2 = Arc::new(super::DescriptorGate::new(202));
+        let list_a = host.new_list().expect("list a");
+        let list_b = host.new_list().expect("list b");
+        // Register in opposite orders on the two lists.
+        list_a.note_descriptor_gate(&gate_1);
+        list_a.note_descriptor_gate(&gate_2);
+        list_b.note_descriptor_gate(&gate_2);
+        list_b.note_descriptor_gate(&gate_1);
+
+        let gates_a = super::collect_descriptor_gates(&[&list_a]);
+        let gates_b = super::collect_descriptor_gates(&[&list_b]);
+        assert_eq!(gates_a.len(), 2);
+        assert_eq!(gates_b.len(), 2);
+        assert_eq!(gates_a[0].id, 201);
+        assert_eq!(gates_a[1].id, 202);
+        assert_eq!(gates_b[0].id, 201);
+        assert_eq!(gates_b[1].id, 202);
+
+        let bar = Arc::new(Barrier::new(2));
+        let (b1, b2) = (Arc::clone(&bar), Arc::clone(&bar));
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            for _ in 0..20 {
+                super::send_with_descriptor_gates(&gates_a, 0, || Ok(())).unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..20 {
+                super::send_with_descriptor_gates(&gates_b, 0, || Ok(())).unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(gate_1.submit_epoch(), 40);
+        assert_eq!(gate_2.submit_epoch(), 40);
+        list_a.close();
+        list_b.close();
+    }
+
+    #[test]
+    fn failed_signal_never_publishes_fence_point_or_advances_epoch() {
+        use std::sync::Arc;
+        let gate = Arc::new(super::DescriptorGate::new(301));
+        let err = super::send_with_descriptor_gates(&[Arc::clone(&gate)], 42_000, || {
+            Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+        });
+        assert!(err.is_err());
+        assert_eq!(gate.published_fence(), 0, "failed Signal must not publish fence_point");
+        assert_eq!(gate.submit_epoch(), 0, "failed Signal must not advance submit_epoch");
+        // Subsequent writer must succeed immediately without blocking on unsignalled fence 42_000.
+        let _w = gate.begin_write();
+    }
+
+    #[test]
+    fn same_heap_submission_is_starvation_resistant_under_four_producers() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+        let gate = Arc::new(super::DescriptorGate::new(401));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bar = Arc::new(Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let g = Arc::clone(&gate);
+            let s = Arc::clone(&stop);
+            let b = Arc::clone(&bar);
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                while !s.load(Ordering::Relaxed) {
+                    let _w = g.begin_write();
+                }
+            }));
+        }
+        bar.wait();
+        let t0 = Instant::now();
+        for _ in 0..25 {
+            super::send_with_descriptor_gates(&[Arc::clone(&gate)], 0, || Ok(())).unwrap();
+        }
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "25 same-heap submissions under 4 producers must complete without starvation (took {elapsed:?})"
+        );
+        assert_eq!(gate.submit_epoch(), 25);
+    }
+
+    #[test]
+    fn stalled_producer_triggers_bounded_submission_timeout_failure() {
+        if !failure_child("gate-timeout") {
+            return;
+        }
+        use std::sync::{Arc, atomic::Ordering};
+        super::GATE_TIMEOUT_MS.store(80, Ordering::Release);
+        super::on_failure(|reason| {
+            assert!(
+                reason.contains("descriptor submission timed out"),
+                "unexpected failure reason: {reason}"
+            );
+            std::process::exit(73);
+        });
+        let gate = Arc::new(super::DescriptorGate::new(501));
+        let _stalled = gate.begin_write();
+        let _ = super::send_with_descriptor_gates(&[Arc::clone(&gate)], 1, || Ok(()));
+        panic!("expected bounded timeout failure");
     }
 
     static COMPLETION_WORD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
