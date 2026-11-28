@@ -282,7 +282,7 @@ fn rgba(sub: u32, x: u32, y: u32) -> [u8; 4] {
 /// reads the texel's bytes / 255; wrap at u = 1.125 lands on texel 0 of a
 /// 4-wide level; linear between texels 0 and 1 is their mean.
 #[test]
-fn v1_array_level_typeless_view_and_samplers_end_to_end() {
+pub(super) fn v1_array_level_typeless_view_and_samplers_end_to_end() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -351,7 +351,7 @@ fn v1_array_level_typeless_view_and_samplers_end_to_end() {
 /// texture viewed in a typeless format of another family is refused
 /// (counted) and reads the typed null (zeros).
 #[test]
-fn v2_normalized_format_views_read_through_the_production_descriptor() {
+pub(super) fn v2_normalized_format_views_read_through_the_production_descriptor() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -436,7 +436,7 @@ fn v2_normalized_format_views_read_through_the_production_descriptor() {
 /// point console sampler: each colour channel is decoded per IEC
 /// 61966-2-1, alpha is not.
 #[test]
-fn v1_srgb_view_of_a_unorm_texture_decodes() {
+pub(super) fn v1_srgb_view_of_a_unorm_texture_decodes() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -490,7 +490,7 @@ fn v1_srgb_view_of_a_unorm_texture_decodes() {
 /// SRV of level 1 made by `make_at`, read through a point console sampler,
 /// returns what was written.
 #[test]
-fn v1_uav_write_then_srv_read_of_one_level() {
+pub(super) fn v1_uav_write_then_srv_read_of_one_level() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;

@@ -315,7 +315,7 @@ fn close(got: &[f32], want: &[f32], tolerance: f32, what: &str) {
 /// samplers. A 4x1 R32_FLOAT texture holds 10, 20, 30, 40 (texel centres at
 /// u = 0.125, 0.375, 0.625, 0.875).
 #[test]
-fn c3_filtering_and_addressing() {
+pub(super) fn c3_filtering_and_addressing() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -376,7 +376,7 @@ fn c3_filtering_and_addressing() {
 /// The border colour's components, through an RGBA32F texture: every
 /// channel of a sample outside the texture is the border colour's.
 #[test]
-fn c3_border_colour_components() {
+pub(super) fn c3_border_colour_components() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -412,7 +412,7 @@ fn c3_border_colour_components() {
 /// Explicit mip selection, LOD bounds and LOD bias. An 8x8 RGBA32F texture
 /// of four levels holds `m + 1` in every texel of level `m`.
 #[test]
-fn c3_mip_selection_lod_bounds_and_bias() {
+pub(super) fn c3_mip_selection_lod_bounds_and_bias() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -494,7 +494,7 @@ fn c3_mip_selection_lod_bounds_and_bias() {
 /// Comparison and min/max reduction samplers. A 2x1 R32_FLOAT texture holds
 /// 0.25 and 0.75 (texel centres at u = 0.25 and 0.75).
 #[test]
-fn c3_comparison_and_reduction() {
+pub(super) fn c3_comparison_and_reduction() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -580,7 +580,7 @@ fn c3_comparison_and_reduction() {
 /// level where the host has the anisotropic point-mip filter (WARP does), as
 /// the description says; before M3E-C it blended levels as linear mips do.
 #[test]
-fn c2_anisotropic_point_mip_selects_the_nearest_level() {
+pub(super) fn c2_anisotropic_point_mip_selects_the_nearest_level() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -627,7 +627,7 @@ fn c2_anisotropic_point_mip_selects_the_nearest_level() {
 /// its own reason, the device survives (each of these removed it before
 /// M3E-C), and the sampler samples as its normalized form says.
 #[test]
-fn c2_out_of_range_d3d12_samplers_are_normalized() {
+pub(super) fn c2_out_of_range_d3d12_samplers_are_normalized() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;

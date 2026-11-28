@@ -7731,3 +7731,8 @@ mod m3ec_tests;
 #[cfg(all(test, windows))]
 #[path = "m3ev_tests.rs"]
 mod m3ev_tests;
+
+/// (P1) Physical synthetic validation workloads (test-only, `#[ignore]`).
+#[cfg(all(test, windows))]
+#[path = "p1_tests.rs"]
+mod p1_tests;

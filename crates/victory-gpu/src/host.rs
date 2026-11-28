@@ -13466,3 +13466,8 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         }
     }
 }
+
+/// (P1) Physical synthetic validation probe (test-only; observes the host).
+#[cfg(all(test, windows))]
+#[path = "p1_probe.rs"]
+pub(crate) mod p1_probe;
