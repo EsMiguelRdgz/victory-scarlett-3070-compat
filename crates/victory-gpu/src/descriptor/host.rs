@@ -5112,12 +5112,9 @@ fn make_twinned(
             Some(Some(texture))
         }
         View::Sampler(words) => {
-            // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
-                std::ptr::from_ref(words)
-                    .cast::<D3D12_SAMPLER_DESC>()
-                    .read_unaligned()
-            };
+            // (M3E-C D1) Into the documented ranges first: on WARP several
+            // descriptions outside them remove the device.
+            let desc = crate::sampler::d3d12(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -7724,3 +7721,8 @@ mod format_view_tests {
 #[cfg(all(test, windows))]
 #[path = "m3ea_tests.rs"]
 mod m3ea_tests;
+
+/// (M3E-C) Sampler and sampling regressions.
+#[cfg(all(test, windows))]
+#[path = "m3ec_tests.rs"]
+mod m3ec_tests;
