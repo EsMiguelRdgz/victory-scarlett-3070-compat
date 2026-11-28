@@ -978,3 +978,218 @@ fn shader_descriptor_boundary_numerical_readback() {
     release_com(guest_buffer);
     release_com(other);
 }
+
+/// Phase 4 (M3C-2A): Dynamic descriptor allocator benchmark across
+/// 25%, 50%, 75%, 90%, 95%, 99%, and 99.9% occupancy, variable contiguous
+/// sizes, fragmented heaps, recovery latency, and 1/2/4/8 concurrent producers.
+/// Runs with warmup, 3 repetitions, independent 120s watchdog, and JSONL output.
+#[test]
+#[ignore]
+fn perf_audit_b_dynamic_allocator() {
+    if !run_with_watchdog(120) {
+        return;
+    }
+    let Some(_) = crate::host::host() else {
+        std::process::exit(77);
+    };
+    println!("=== M3C-2A Phase 4: Dynamic Descriptor Allocator Benchmark ===");
+
+    const BLOCK: u32 = 16;
+    let occ_permille: &[(u32, &str)] = &[
+        (250, "25%"),
+        (500, "50%"),
+        (750, "75%"),
+        (900, "90%"),
+        (950, "95%"),
+        (990, "99%"),
+        (999, "99.9%"),
+    ];
+
+    for &(permille, occ_label) in occ_permille {
+        for rep in 1..=REPS {
+            let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+            let host_heap = crate::descriptor::heap(heap_obj)
+                .host()
+                .expect("host view heap");
+            let cap = host_heap.dynamic_count();
+            let total_blocks = cap / BLOCK;
+
+            let mut blocks = Vec::with_capacity(total_blocks as usize);
+            for _ in 0..total_blocks {
+                blocks.push(host_heap.dynamic(BLOCK).expect("fill blocks"));
+            }
+            let mut kept = Vec::new();
+            for (i, slot_idx) in blocks.into_iter().enumerate() {
+                if (i % 1000) < (permille as usize) {
+                    kept.push((slot_idx, BLOCK));
+                } else {
+                    host_heap.release(slot_idx, BLOCK);
+                }
+            }
+
+            let sizes = [1u32, 4, 8, 16, 32, 64];
+            let mut active: Vec<(u32, u32)> = Vec::new();
+            for i in 0..30usize {
+                let n = sizes[i % sizes.len()];
+                if let Some(s) = host_heap.dynamic(n) {
+                    active.push((s, n));
+                }
+                if active.len() > 8 {
+                    let (old, old_n) = active.remove(0);
+                    host_heap.release(old, old_n);
+                }
+            }
+            for (s, n) in active.drain(..) {
+                host_heap.release(s, n);
+            }
+
+            let mut alloc_ns = Vec::with_capacity(300);
+            let mut refused = 0usize;
+            let mut succeeded = 0usize;
+            let wall_start = Instant::now();
+            for i in 0..300usize {
+                let n = sizes[i % sizes.len()];
+                if i % 3 == 0 && !active.is_empty() {
+                    let (old, old_n) = active.remove(0);
+                    host_heap.release(old, old_n);
+                }
+                let t0 = Instant::now();
+                let got = host_heap.dynamic(n);
+                alloc_ns.push(t0.elapsed().as_nanos() as u64);
+                match got {
+                    Some(s) => {
+                        succeeded += 1;
+                        active.push((s, n));
+                    }
+                    None => {
+                        refused += 1;
+                    }
+                }
+            }
+            let wall_s = wall_start.elapsed().as_secs_f64();
+            let ops_per_sec = 300.0 / wall_s.max(1e-9);
+            let refusal_pct = (refused as f64 / 300.0) * 100.0;
+
+            for (s, n) in active.drain(..) {
+                host_heap.release(s, n);
+            }
+            let mut released_run = 0u32;
+            while released_run < 64 {
+                let Some((s, n)) = kept.pop() else { break };
+                host_heap.release(s, n);
+                released_run += n;
+            }
+            let t_rec = Instant::now();
+            let recovered = host_heap.dynamic(64);
+            let rec_us = t_rec.elapsed().as_nanos() as f64 / 1_000.0;
+            if let Some(s) = recovered {
+                host_heap.release(s, 64);
+            }
+
+            record_stats(
+                "allocator_fragmented",
+                &format!("B.1_frag_occ={occ_label}"),
+                rep,
+                summarize(&mut alloc_ns),
+                &format!(
+                    ",\"occ\":\"{occ_label}\",\"ok\":{succeeded},\"refused\":{refused},\"refusal_pct\":{refusal_pct:.2},\"ops_per_sec\":{ops_per_sec:.1},\"recovery_us\":{rec_us:.3},\"recovered\":{}",
+                    recovered.is_some()
+                ),
+            );
+
+            for (s, n) in kept.drain(..) {
+                host_heap.release(s, n);
+            }
+            assert_eq!(host_heap.dynamic_free(), cap);
+            release_com(heap_obj);
+        }
+    }
+
+    for &(permille, occ_label) in &[(750u32, "75%"), (950, "95%"), (990, "99%"), (999, "99.9%")] {
+        for &threads in &[1usize, 2, 4, 8] {
+            for rep in 1..=REPS {
+                let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+                let host_heap = crate::descriptor::heap(heap_obj)
+                    .host()
+                    .expect("host view heap");
+                let cap = host_heap.dynamic_count();
+                let total_blocks = cap / BLOCK;
+                let mut blocks = Vec::with_capacity(total_blocks as usize);
+                for _ in 0..total_blocks {
+                    blocks.push(host_heap.dynamic(BLOCK).expect("conc fill"));
+                }
+                let mut kept = Vec::new();
+                for (i, slot_idx) in blocks.into_iter().enumerate() {
+                    if (i % 1000) < (permille as usize) {
+                        kept.push((slot_idx, BLOCK));
+                    } else {
+                        host_heap.release(slot_idx, BLOCK);
+                    }
+                }
+
+                const OPS_PER_THREAD: usize = 100;
+                let bar = Arc::new(Barrier::new(threads));
+                let heap_addr = heap_obj as usize;
+                let wall_start = Instant::now();
+                let mut handles = Vec::with_capacity(threads);
+                for tid in 0..threads {
+                    let bar = Arc::clone(&bar);
+                    handles.push(std::thread::spawn(move || {
+                        let h = crate::descriptor::heap(heap_addr as This)
+                            .host()
+                            .expect("heap");
+                        let sizes = [1u32, 4, 8, 16, 32];
+                        bar.wait();
+                        for i in 0..10usize {
+                            let n = sizes[(i + tid) % sizes.len()];
+                            if let Some(s) = h.dynamic(n) {
+                                h.release(s, n);
+                            }
+                        }
+                        bar.wait();
+                        let mut ns = Vec::with_capacity(OPS_PER_THREAD);
+                        let mut refused = 0usize;
+                        for i in 0..OPS_PER_THREAD {
+                            let n = sizes[(i + tid) % sizes.len()];
+                            let t0 = Instant::now();
+                            let got = h.dynamic(n);
+                            ns.push(t0.elapsed().as_nanos() as u64);
+                            if let Some(s) = got {
+                                h.release(s, n);
+                            } else {
+                                refused += 1;
+                            }
+                        }
+                        (ns, refused)
+                    }));
+                }
+                let mut all_ns = Vec::with_capacity(threads * OPS_PER_THREAD);
+                let mut total_refused = 0usize;
+                for jh in handles {
+                    let (ns, r) = jh.join().expect("conc thread");
+                    all_ns.extend(ns);
+                    total_refused += r;
+                }
+                let wall_s = wall_start.elapsed().as_secs_f64();
+                let total_ops = threads * OPS_PER_THREAD;
+                let ops_per_sec = total_ops as f64 / wall_s.max(1e-9);
+                let rate = (total_refused as f64 / total_ops as f64) * 100.0;
+                record_stats(
+                    "allocator_concurrent",
+                    &format!("B.2_conc_{threads}t_occ={occ_label}"),
+                    rep,
+                    summarize(&mut all_ns),
+                    &format!(
+                        ",\"threads\":{threads},\"occ\":\"{occ_label}\",\"refused\":{total_refused},\"refusal_pct\":{rate:.2},\"ops_per_sec\":{ops_per_sec:.1}"
+                    ),
+                );
+
+                for (s, n) in kept.drain(..) {
+                    host_heap.release(s, n);
+                }
+                assert_eq!(host_heap.dynamic_free(), cap);
+                release_com(heap_obj);
+            }
+        }
+    }
+}
