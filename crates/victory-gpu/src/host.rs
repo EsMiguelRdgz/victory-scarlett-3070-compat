@@ -2281,7 +2281,8 @@ fn record_plane_pass(
                 },
                 ..Default::default()
             };
-            let target = host.dsv(depth, Some(&target));
+            // (One level and slice of the texture: always inside it.)
+            let Some(target) = host.dsv(depth, Some(&target)) else { continue };
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: pass.cpu + (slot * pass.step) as usize,
@@ -7268,7 +7269,43 @@ impl Host {
     }
 
     /// A host render target view of `resource`, valid until it is recorded.
+    /// (M3E-A E2) `None` for a description outside the resource (counted in
+    /// `descriptor::views::REFUSED`): a clear through it is left out, and a
+    /// draw binds [`Host::null_rtv`] in its place (a null view, which D3D12
+    /// allows to be bound, writes nothing; it must not be cleared).
     pub(crate) fn rtv(
+        &self,
+        resource: Option<&ID3D12Resource>,
+        desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+    ) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        use crate::descriptor::views;
+        let mut checked = desc.copied();
+        if let Some(r) = resource {
+            let shape = views::Shape::of(r);
+            let fit = match checked.as_mut() {
+                Some(d) => views::rtv(d, &shape).map_err(|why| (why, d.ViewDimension.0)),
+                None => views::whole(&shape).map_err(|why| (why, 0)),
+            };
+            if let Err((why, dimension)) = fit {
+                views::refused(views::ViewKind::Target, why, dimension);
+                return None;
+            }
+        }
+        Some(self.make_rtv(resource, checked.as_ref()))
+    }
+
+    /// (M3E-A E2) A null render target view in `format` (0: RGBA8), bound
+    /// where a target's view was refused: draws write nothing to it.
+    pub(crate) fn null_rtv(&self, format: DXGI_FORMAT) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let desc = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: if format.0 == 0 { DXGI_FORMAT_R8G8B8A8_UNORM } else { format },
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        self.make_rtv(None, Some(&desc))
+    }
+
+    fn make_rtv(
         &self,
         resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
@@ -7286,19 +7323,33 @@ impl Host {
     }
 
     /// A host depth view of `resource`, valid until it is recorded.
+    /// (M3E-A E2) `None` for a description outside the resource (counted in
+    /// `descriptor::views::REFUSED`): the draw binds no depth view, a clear
+    /// of it is left out. D3D12 has no null depth view.
     pub(crate) fn dsv(
         &self,
         resource: &ID3D12Resource,
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
-    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    ) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        use crate::descriptor::views;
+        let mut checked = desc.copied();
+        let shape = views::Shape::of(resource);
+        let fit = match checked.as_mut() {
+            Some(d) => views::dsv(d, &shape).map_err(|why| (why, d.ViewDimension.0)),
+            None => views::whole(&shape).map_err(|why| (why, 0)),
+        };
+        if let Err((why, dimension)) = fit {
+            views::refused(views::ViewKind::Depth, why, dimension);
+            return None;
+        }
         let slot = self.next_dsv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
         // SAFETY: a slot of our heap and a live resource.
         unsafe {
             let mut handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
             handle.ptr += (slot * self.dsv_size) as usize;
             self.device
-                .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
-            handle
+                .CreateDepthStencilView(resource, checked.as_ref().map(|d| d as *const _), handle);
+            Some(handle)
         }
     }
 
