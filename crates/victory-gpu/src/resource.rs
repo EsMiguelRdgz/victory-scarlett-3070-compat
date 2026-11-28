@@ -3805,7 +3805,7 @@ impl Drop for Resource {
             }
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
@@ -4186,7 +4186,7 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_registered::<Resource>(this, || crate::descriptor::forget(this as usize))
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.

@@ -143,7 +143,7 @@ pub(crate) enum Bound<'a> {
     Unordered(&'a ID3D12Resource, D3D12_UNORDERED_ACCESS_VIEW_DESC),
 }
 
-fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Vec<u8> {
+pub(crate) fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Vec<u8> {
     match crate::host::compile(source, entry, target) {
         Ok(code) => code,
         Err(e) => panic!("fixture shader does not compile ({e}):\n{source}"),

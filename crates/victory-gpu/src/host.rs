@@ -1360,7 +1360,370 @@ impl Drop for PreludeSlot {
     }
 }
 
+/// Per-heap descriptor publication gate (M3C-2S):
+/// - Scopes descriptor synchronization to the actual `HostHeap`s referenced by
+///   submitted command lists rather than serializing unrelated heaps globally.
+/// - Starvation-resistant: `waiting_senders > 0` stops new producers from
+///   entering while a submission drains active producers; both producer waits
+///   and submitter drains use bounded deadlines (60s default, configurable in
+///   tests) with terminal failure on timeout.
+/// - Never holds the gate mutex across native Win32 fence waits; reuses a
+///   thread-local Win32 event handle instead of creating/closing one per wait.
+/// - Publishes a native fence point after a successful signal. Failure closes
+///   the affected heaps to subsequent mutation.
+/// - Enforces non-reentrant producer admission via thread-local depth check.
+#[derive(Default)]
+struct GateState {
+    terminal: bool,
+    producers: usize,
+    waiting_senders: usize,
+    fence_point: u64,
+}
+
+// Independent slots in a never-submitted heap need not contend on one cache line.
+#[repr(align(64))]
+#[derive(Default)]
+struct WriterLane(std::sync::RwLock<()>);
+
+pub(crate) enum SlotWrite<'a> {
+    Unsubmitted { _guard: std::sync::RwLockReadGuard<'a, ()> },
+    Submitted { _guard: DescriptorWriteGuard<'a> },
+}
+
+pub(crate) struct DescriptorGate {
+    exposed: std::sync::atomic::AtomicBool,
+    lanes: [WriterLane; 16],
+    id: u64,
+    #[cfg(test)]
+    submit_epoch: std::sync::atomic::AtomicU64,
+    state: Mutex<GateState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+pub(crate) static GATE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(60_000);
+
+fn gate_timeout_ms() -> u64 {
+    #[cfg(test)]
+    {
+        GATE_TIMEOUT_MS.load(Ordering::Acquire)
+    }
+    #[cfg(not(test))]
+    {
+        60_000
+    }
+}
+
+struct ThreadWaitEvent(windows::Win32::Foundation::HANDLE);
+impl Drop for ThreadWaitEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: thread-owned Win32 event created by `CreateEventW`.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static WAIT_EVENT: std::cell::RefCell<Option<ThreadWaitEvent>> = const { std::cell::RefCell::new(None) };
+    static IN_DESCRIPTOR_WRITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns the current completed value of the direct queue's native fence (0 if
+/// the host device is not initialized or removed).
+#[cfg(test)]
+pub(crate) fn completed_direct_fence() -> u64 {
+    let Some(host) = HOST.get().and_then(Option::as_ref) else {
+        return 0;
+    };
+    // SAFETY: live direct fence.
+    let v = unsafe { host.fence.GetCompletedValue() };
+    if v == u64::MAX { 0 } else { v }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECT_DESCRIPTOR_SIGNAL_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static OBSERVE_DESCRIPTOR_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<u64>>> = const { std::cell::Cell::new(None) };
+}
+
+fn confirm_direct_fence(point: u64, timeout_ms: u64) -> bool {
+    let Some(host) = HOST.get().and_then(Option::as_ref) else {
+        return false;
+    };
+    let fence = &host.fence;
+    // SAFETY: live direct fence; event handle is owned by the current thread.
+    unsafe {
+        let mut value = fence.GetCompletedValue();
+        if value == u64::MAX {
+            return false;
+        }
+        if value < point {
+            #[cfg(test)]
+            if let Some(observer) = OBSERVE_DESCRIPTOR_WAIT.take() { observer.send(point).unwrap(); }
+            let waited = WAIT_EVENT.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none()
+                    && let Ok(ev) = CreateEventW(None, false, false, None)
+                {
+                    *slot = Some(ThreadWaitEvent(ev));
+                }
+                let Some(ev) = slot.as_ref() else {
+                    return false;
+                };
+                fence.SetEventOnCompletion(point, ev.0).is_ok()
+                    && WaitForSingleObject(ev.0, timeout_ms.min(u64::from(u32::MAX)) as u32)
+                        == windows::Win32::Foundation::WAIT_OBJECT_0
+            });
+            value = if waited { fence.GetCompletedValue() } else { 0 };
+        }
+        value >= point && value != u64::MAX
+    }
+}
+
+pub(crate) struct DescriptorWriteGuard<'a> {
+    gate: &'a DescriptorGate,
+}
+
+impl Drop for DescriptorWriteGuard<'_> {
+    fn drop(&mut self) {
+        IN_DESCRIPTOR_WRITE.with(|d| {
+            let cur = d.get();
+            debug_assert!(cur > 0, "DescriptorWriteGuard depth underflow");
+            d.set(cur.saturating_sub(1));
+        });
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.producers -= 1;
+        if state.producers == 0 {
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
+impl DescriptorGate {
+    pub(crate) fn new(id: u64) -> Self {
+        Self {
+            id,
+            exposed: Default::default(),
+            lanes: Default::default(),
+            #[cfg(test)]
+            submit_epoch: std::sync::atomic::AtomicU64::new(0),
+            state: Mutex::new(GateState::default()),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_epoch(&self) -> u64 {
+        self.submit_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn slot_write(&self, index: u32) -> SlotWrite<'_> {
+        if !self.exposed.load(Ordering::Acquire) {
+            let lane = &self.lanes[index as usize % self.lanes.len()];
+            let guard = lane.0.read().unwrap_or_else(|e| e.into_inner());
+            if !self.exposed.load(Ordering::Acquire) {
+                return SlotWrite::Unsubmitted { _guard: guard };
+            }
+        }
+        SlotWrite::Submitted { _guard: self.begin_write() }
+    }
+
+    // Called under the gate state mutex before first dispatch. Closing the
+    // fast path and then visiting all lanes drains every pre-exposure writer.
+    fn expose(&self, deadline: std::time::Instant) {
+        if self.exposed.swap(true, Ordering::AcqRel) { return; }
+        for lane in &self.lanes {
+            loop {
+                match lane.0.try_write() {
+                    Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => break,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if std::time::Instant::now() >= deadline {
+                            fail(format_args!("descriptor submission timed out draining unsubmitted heap {}", self.id));
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn published_fence(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).fence_point
+    }
+
+    /// Admits a CPU descriptor writer for this heap, waiting (without holding
+    /// the gate mutex) for any published in-flight GPU fence and yielding to
+    /// draining submitters. Forbids nested admission on the same thread.
+    pub(crate) fn begin_write(&self) -> DescriptorWriteGuard<'_> {
+        IN_DESCRIPTOR_WRITE.with(|d| {
+            debug_assert_eq!(
+                d.get(),
+                0,
+                "nested DescriptorGate::begin_write detected; use *_locked helper"
+            );
+        });
+        let timeout_ms = gate_timeout_ms();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.terminal {
+                drop(state);
+                fail(format_args!("unconfirmed descriptor submission on heap {}", self.id));
+            }
+            if state.waiting_senders > 0 {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    drop(state);
+                    fail(format_args!(
+                        "descriptor producer timed out after {timeout_ms}ms waiting for submission drain on heap {}",
+                        self.id
+                    ));
+                }
+                let (next, _) = self
+                    .changed
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                continue;
+            }
+            if state.fence_point != 0 {
+                let point = state.fence_point;
+                // Release the gate mutex before blocking on the native GPU fence.
+                drop(state);
+                let remaining_ms = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as u64;
+                if remaining_ms == 0 || !confirm_direct_fence(point, remaining_ms) {
+                    fail(format_args!(
+                        "descriptor mutation could not confirm direct fence {point}"
+                    ));
+                }
+                state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.fence_point == point {
+                    state.fence_point = 0;
+                    self.changed.notify_all();
+                }
+                continue;
+            }
+            state.producers += 1;
+            IN_DESCRIPTOR_WRITE.with(|d| d.set(d.get() + 1));
+            return DescriptorWriteGuard { gate: self };
+        }
+    }
+}
+
+/// Drains active descriptor writers on all `gates` in canonical `gate.id`
+/// order, executes `send` (`ExecuteCommandLists` + `Signal`), and publishes
+/// `point` on success. On signal failure the heap enters a terminal state.
+fn send_with_descriptor_gates(
+    gates: &[std::sync::Arc<DescriptorGate>],
+    point: u64,
+    send: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if gates.is_empty() {
+        return send();
+    }
+    struct Rollback<'a>(Vec<&'a std::sync::Arc<DescriptorGate>>);
+    impl Drop for Rollback<'_> {
+        fn drop(&mut self) {
+            for gate in self.0.drain(..) {
+                let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.waiting_senders = state.waiting_senders.saturating_sub(1);
+                gate.changed.notify_all();
+            }
+        }
+    }
+
+    let timeout_ms = gate_timeout_ms();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut entered = Rollback(Vec::with_capacity(gates.len()));
+
+    for gate in gates {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.terminal {
+            drop(state);
+            fail(format_args!("unconfirmed descriptor submission on heap {}", gate.id));
+        }
+        gate.expose(deadline);
+        state.waiting_senders += 1;
+        entered.0.push(gate);
+        while state.producers != 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                drop(state);
+                drop(entered);
+                fail(format_args!(
+                    "descriptor submission timed out after {timeout_ms}ms draining producers on heap {}",
+                    gate.id
+                ));
+            }
+            let (next, _) = gate
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
+    }
+
+    let result = send();
+
+    let drained = std::mem::take(&mut entered.0);
+    for gate in drained {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if result.is_ok() {
+            state.fence_point = state.fence_point.max(point);
+            #[cfg(test)]
+            gate.submit_epoch.fetch_add(1, Ordering::AcqRel);
+        } else {
+            // ExecuteCommandLists may already have consumed these descriptors.
+            state.terminal = true;
+        }
+        state.waiting_senders = state.waiting_senders.saturating_sub(1);
+        gate.changed.notify_all();
+    }
+    result
+}
+
+/// Clears `fence_point` on `gates` after synchronous submission completion is
+/// confirmed, avoiding a redundant `GetCompletedValue` check on the next write.
+fn clear_completed_descriptor_gates(gates: &[std::sync::Arc<DescriptorGate>], point: u64) {
+    for gate in gates {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.fence_point != 0 && state.fence_point <= point {
+            state.fence_point = 0;
+            gate.changed.notify_all();
+        }
+    }
+}
+
+fn collect_descriptor_gates(runs: &[&HostList]) -> Vec<std::sync::Arc<DescriptorGate>> {
+    let mut gates: Vec<std::sync::Arc<DescriptorGate>> = Vec::new();
+    for list in runs {
+        let recorded = list.descriptor_gates.lock().unwrap_or_else(|e| e.into_inner());
+        for gate in recorded.iter() {
+            if !gates.iter().any(|g| g.id == gate.id) {
+                gates.push(std::sync::Arc::clone(gate));
+            }
+        }
+    }
+    gates.sort_unstable_by_key(|g| g.id);
+    gates
+}
+
+fn repeated_recording(runs: &[&HostList]) -> bool {
+    if runs.len() < 2 { return false; }
+    let mut seen = std::collections::HashSet::new();
+    runs.iter().any(|&list| !seen.insert(std::ptr::from_ref(list)))
+}
+
 pub(crate) struct HostList {
+    recording_id: std::sync::atomic::AtomicU64,
+    last_use: std::sync::atomic::AtomicU64,
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
@@ -1408,6 +1771,10 @@ pub(crate) struct HostList {
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    /// Per-heap descriptor publication gates for every `HostHeap` bound or
+    /// referenced by this recording (M3C-2S), drained in canonical order on
+    /// submission and cleared on `HostList::reset`.
+    descriptor_gates: Mutex<Vec<std::sync::Arc<DescriptorGate>>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -3120,6 +3487,20 @@ fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
+#[cfg(test)]
+pub(crate) static FORCE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any asynchronous GPU submission (`execute_late`) is currently in
+/// flight and may still be reading live shader-visible descriptor slots.
+pub(crate) fn has_in_flight_work() -> bool {
+    #[cfg(test)]
+    if FORCE_IN_FLIGHT.load(Ordering::Acquire) {
+        return true;
+    }
+    flying()
+}
+
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
 /// before they are settled, if so. Preparing reads title memory on the
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
@@ -3750,6 +4131,8 @@ fn late_helper() {
 /// the card has run them and looks at what queues hold, and with [`relay`]
 /// the one that lands flights.
 fn late_threads() {
+    #[cfg(test)]
+    if std::env::var_os("SCARLETT_REPLAY_FIXTURE").is_some() { return; }
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
@@ -4609,6 +4992,9 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
+                descriptor_gates: Mutex::default(),
+                recording_id: std::sync::atomic::AtomicU64::new(next_epoch()),
+                last_use: std::sync::atomic::AtomicU64::new(0),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -5659,7 +6045,11 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        if repeated_recording(runs) {
+            self.submit_repeated(runs);
+        } else {
+            self.submit(runs, &[], false);
+        }
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -5684,6 +6074,13 @@ impl Host {
     /// at each place of `order` in `parts` ([`joins`]).
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
+        let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
+        if repeated_recording(&runs) {
+            // Each occurrence owns a separate refresh/execute/readback interval.
+            self.submit_repeated(&runs);
             crate::list::recycle(lists, &order);
             return;
         }
@@ -5996,7 +6393,28 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
+    fn signal_descriptor_submission(&self, point: u64) -> windows::core::Result<()> {
+        #[cfg(test)]
+        if INJECT_DESCRIPTOR_SIGNAL_FAILURE.replace(false) {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
+        unsafe { self.queue.Signal(&self.fence, point) }
+    }
+
+    fn submit_repeated(&self, runs: &[&HostList]) {
+        let mut guard = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        for &list in runs {
+            (guard, _) = self.submit_locked(guard, &[list], &[], false);
+        }
+    }
+
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        let guard = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, sent) = self.submit_locked(guard, runs, parts, late);
+        sent.map(|sent| (guard, sent))
+    }
+
+    fn submit_locked<'a>(&'a self, mut submitted: std::sync::MutexGuard<'a, u64>, runs: &[&HostList], parts: &[usize], late: bool) -> (std::sync::MutexGuard<'a, u64>, Option<Sent>) {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6004,7 +6422,6 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6017,6 +6434,12 @@ impl Host {
         // what they write.
         // Or the reads are done on the card, behind the flights.
         // (Coder W, `VICTORY_FILL_FROM_PLACED`) Fills that read a copy at its place read its source.
+        // Shared closed recordings own mutable upload/readback and scratch
+        // storage. Land their prior CPU effects before preparing the next use.
+        let finished = FINISHED.load(Ordering::Acquire);
+        if runs.iter().any(|l| l.last_use.load(Ordering::Acquire) > finished) {
+            self.settle(&mut submitted, WHY_SYNC);
+        }
         if late && place::fill_from_placed() != 0 {
             let written = line().written.clone();
             place::redirect_fills(runs, &written);
@@ -6089,6 +6512,7 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        for list in runs { list.last_use.store(this_submission, Ordering::Release); }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -6232,7 +6656,13 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
-        drop(heaps_synced);
+        if heaps_synced.finish() {
+            // P2-4: `sync_heaps` deferred destructive overwrites of already-mirrored
+            // live shader-visible slots while flights were in flight. Settle only
+            // those flights now and flush the deferred overwrites before submitting.
+            self.settle(&mut submitted, WHY_SYNC);
+            crate::descriptor::flush_deferred_heaps();
+        }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
@@ -6251,6 +6681,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        let descriptor_gates = collect_descriptor_gates(runs);
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -6264,14 +6695,14 @@ impl Host {
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
+            let signalled = send_with_descriptor_gates(&descriptor_gates, *submitted, || unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
-                self.queue.Signal(&self.fence, *submitted)
-            };
+                self.signal_descriptor_submission(*submitted)
+            });
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6301,7 +6732,7 @@ impl Host {
                 writes,
             };
             working(was_working);
-            return Some((submitted, sent));
+            return (submitted, Some(sent));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -6326,11 +6757,11 @@ impl Host {
             }
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
-            let signalled = unsafe {
+            let signalled = send_with_descriptor_gates(&descriptor_gates, *submitted, || unsafe {
                 self.queue.ExecuteCommandLists(group);
-                self.card_sent();
-                self.queue.Signal(&self.fence, *submitted)
-            };
+                self.signal_descriptor_submission(*submitted)
+            });
+            self.card_sent();
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             let waited = match signalled {
@@ -6344,6 +6775,7 @@ impl Host {
                         "host submission not waited for",
                     );
                     if ok {
+                        clear_completed_descriptor_gates(&descriptor_gates, *submitted);
                         stood(started);
                     }
                     working(true);
@@ -6465,7 +6897,7 @@ impl Host {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
         working(was_working);
-        None
+        (submitted, None)
     }
 
     /// With `VICTORY_D3D12_DRED`: the faulting address and the allocations
@@ -6889,13 +7321,27 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
+    pub(crate) fn recording_id(&self) -> u64 { self.recording_id.load(Ordering::Relaxed) }
+
+    /// Records that this command list binds or reads from the descriptor heap
+    /// protected by `gate` (M3C-2S), so submission drains and publishes a fence
+    /// point on that gate.
+    pub(crate) fn note_descriptor_gate(&self, gate: &std::sync::Arc<DescriptorGate>) {
+        let mut gates = self.descriptor_gates.lock().unwrap_or_else(|e| e.into_inner());
+        if !gates.iter().any(|g| g.id == gate.id) {
+            gates.push(std::sync::Arc::clone(gate));
+        }
+    }
+
     pub(crate) fn reset(&self) {
+        self.recording_id.store(next_epoch(), Ordering::Relaxed);
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.descriptor_gates.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7514,8 +7960,8 @@ impl HostList {
     }
 
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
-    /// title heap's address, and the slot) shows.
-    pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
+    /// title heap's monotonic ID, and the slot) shows.
+    pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (u64, u32)) {
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
@@ -12163,6 +12609,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 
     impl super::Host {
+        pub(crate) fn pause_warp_queue_for_test(&self) -> super::ID3D12Fence {
+            assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+            unsafe {
+                let fence = self.device.CreateFence(0, super::D3D12_FENCE_FLAG_NONE).unwrap();
+                self.queue.Wait(&fence, 1).unwrap();
+                fence
+            }
+        }
+
         pub(crate) fn check_debug_layer(&self, f: impl FnOnce()) {
             let Some(queue) = &self.messages else {
                 eprintln!("VICTORY_UNAVAILABLE: enabled D3D12 Debug Layer and InfoQueue required");
@@ -12212,8 +12667,278 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             .env("VICTORY_SPLIT_WAITS", "0")
             .env("VICTORY_MAX_PRELUDES", "0")
             .output().unwrap();
+        if output.status.code() == Some(77) {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host fence required");
+            return false;
+        }
         assert_eq!(output.status.code(), Some(73), "{}", String::from_utf8_lossy(&output.stderr));
         false
+    }
+
+    #[test]
+    fn descriptor_publication_waits_for_all_producers_and_its_fence() {
+        if !failure_child("descriptor-gate") { return; }
+        use std::sync::{Arc, mpsc::channel};
+        use std::time::Duration;
+        let Some(host) = super::host() else { std::process::exit(77) };
+        let gate = Arc::new(super::DescriptorGate::new(1));
+        let point = unsafe { host.fence.GetCompletedValue() } + 2;
+        let first = gate.begin_write();
+        let (ready, entered) = channel();
+        let (release, released) = channel();
+        let gate_other = Arc::clone(&gate);
+        let other = std::thread::spawn(move || {
+            let _guard = gate_other.begin_write();
+            ready.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (sent, publication) = channel();
+        let gate_sender = Arc::clone(&gate);
+        let sender = std::thread::spawn(move || {
+            super::send_with_descriptor_gates(&[gate_sender], point, || {
+                sent.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        drop(first);
+        assert!(publication.recv_timeout(Duration::from_millis(30)).is_err());
+        release.send(()).unwrap();
+        publication.recv_timeout(Duration::from_secs(2)).unwrap();
+        other.join().unwrap();
+        sender.join().unwrap();
+        unsafe { host.fence.Signal(point - 1).unwrap() };
+        let (done, observed) = channel();
+        let gate_prod = Arc::clone(&gate);
+        let producer = std::thread::spawn(move || {
+            let _guard = gate_prod.begin_write();
+            done.send(()).unwrap();
+        });
+        assert!(observed.recv_timeout(Duration::from_millis(30)).is_err());
+        unsafe { host.fence.Signal(point).unwrap() };
+        observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        producer.join().unwrap();
+        std::process::exit(73)
+    }
+
+    #[test]
+    fn unrelated_heap_gate_never_blocks_on_other_heap_fence_or_drain() {
+        use std::sync::{Arc, mpsc::channel};
+        use std::time::Duration;
+        let gate_a = Arc::new(super::DescriptorGate::new(101));
+        let gate_b = Arc::new(super::DescriptorGate::new(102));
+
+        // Hold an active producer on gate A and start a draining sender on gate A.
+        let prod_a = gate_a.begin_write();
+        let (sent_a, rx_a) = channel();
+        let ga = Arc::clone(&gate_a);
+        let sender_a = std::thread::spawn(move || {
+            super::send_with_descriptor_gates(&[ga], 999_999, || {
+                sent_a.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        // Give sender_a time to enter waiting_senders > 0 on gate A.
+        std::thread::sleep(Duration::from_millis(15));
+
+        // Unrelated gate B must admit writers immediately without blocking on gate A.
+        let (done_b, rx_b) = channel();
+        let gb = Arc::clone(&gate_b);
+        let prod_b = std::thread::spawn(move || {
+            let _g = gb.begin_write();
+            done_b.send(()).unwrap();
+        });
+        rx_b.recv_timeout(Duration::from_secs(1))
+            .expect("unrelated heap gate B must not block on gate A");
+        prod_b.join().unwrap();
+
+        drop(prod_a);
+        rx_a.recv_timeout(Duration::from_secs(2)).unwrap();
+        sender_a.join().unwrap();
+    }
+
+    #[test]
+    fn multi_heap_submission_drains_in_canonical_order_without_deadlock() {
+        use std::sync::{Arc, Barrier};
+        let Some(host) = super::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let gate_1 = Arc::new(super::DescriptorGate::new(201));
+        let gate_2 = Arc::new(super::DescriptorGate::new(202));
+        let list_a = host.new_list().expect("list a");
+        let list_b = host.new_list().expect("list b");
+        // Register in opposite orders on the two lists.
+        list_a.note_descriptor_gate(&gate_1);
+        list_a.note_descriptor_gate(&gate_2);
+        list_b.note_descriptor_gate(&gate_2);
+        list_b.note_descriptor_gate(&gate_1);
+
+        let gates_a = super::collect_descriptor_gates(&[&list_a]);
+        let gates_b = super::collect_descriptor_gates(&[&list_b]);
+        assert_eq!(gates_a.len(), 2);
+        assert_eq!(gates_b.len(), 2);
+        assert_eq!(gates_a[0].id, 201);
+        assert_eq!(gates_a[1].id, 202);
+        assert_eq!(gates_b[0].id, 201);
+        assert_eq!(gates_b[1].id, 202);
+
+        let bar = Arc::new(Barrier::new(2));
+        let (b1, b2) = (Arc::clone(&bar), Arc::clone(&bar));
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            for _ in 0..20 {
+                super::send_with_descriptor_gates(&gates_a, 0, || Ok(())).unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..20 {
+                super::send_with_descriptor_gates(&gates_b, 0, || Ok(())).unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(gate_1.submit_epoch(), 40);
+        assert_eq!(gate_2.submit_epoch(), 40);
+        list_a.close();
+        list_b.close();
+    }
+
+    #[test]
+    fn first_exposure_drains_unsubmitted_writers() {
+        use std::sync::{Arc, mpsc::channel};
+        use std::time::{Duration, Instant};
+        let gate = Arc::new(super::DescriptorGate::new(903));
+        let writer = gate.slot_write(7);
+        let sender_gate = gate.clone();
+        let (sent, observed) = channel();
+        let sender = std::thread::spawn(move || {
+            super::send_with_descriptor_gates(&[sender_gate], 0, || { sent.send(()).unwrap(); Ok(()) }).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !gate.exposed.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(observed.try_recv().is_err());
+        drop(writer);
+        observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        sender.join().unwrap();
+        assert!(matches!(gate.slot_write(7), super::SlotWrite::Submitted { .. }));
+    }
+
+    #[test]
+    fn failed_signal_closes_mutation_admission() {
+        if !failure_child("failed-signal-gate") { return; }
+        super::on_failure(|reason| {
+            assert!(reason.contains("unconfirmed descriptor submission"));
+            std::process::exit(73)
+        });
+        use std::sync::Arc;
+        let gate = Arc::new(super::DescriptorGate::new(301));
+        let err = super::send_with_descriptor_gates(&[Arc::clone(&gate)], 42_000, || {
+            Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+        });
+        assert!(err.is_err());
+        assert_eq!(gate.published_fence(), 0, "failed Signal must not publish fence_point");
+        assert_eq!(gate.submit_epoch(), 0, "failed Signal must not advance submit_epoch");
+        // This writer must enter the terminal contract before touching the heap.
+        let _w = gate.slot_write(12);
+        panic!("failed signal reopened the heap");
+    }
+
+    #[test]
+    fn unconfirmed_signal_is_terminal_in_both_submission_paths() {
+        static GATE: std::sync::OnceLock<std::sync::Arc<super::DescriptorGate>> = std::sync::OnceLock::new();
+        for mode in ["signal-sync", "signal-late"] {
+            if !failure_child(mode) { continue; }
+            let Some(host) = super::host() else { std::process::exit(77) };
+            let detached = crate::list::Detached::synthetic(host);
+            let gate = GATE.get_or_init(|| std::sync::Arc::new(super::DescriptorGate::new(305)));
+            detached.host().note_descriptor_gate(gate);
+            detached.host().defer_write(COMPLETION_WORD.as_ptr().cast(), crate::queue::Written::Value(9), 8);
+            super::on_failure(|reason| {
+                let mode = std::env::var("SCARLETT_M3BR_CHILD").unwrap();
+                if mode == "signal-sync" {
+                    assert!(reason.contains("completion unconfirmed for synchronous"));
+                } else {
+                    assert!(reason.contains("could not be followed by a signal"));
+                }
+                assert!(GATE.get().unwrap().state.lock().unwrap().terminal);
+                assert_eq!(super::FINISHED.load(std::sync::atomic::Ordering::Acquire), 0);
+                assert_eq!(COMPLETION_WORD.load(std::sync::atomic::Ordering::Acquire), 0);
+                std::process::exit(73)
+            });
+            super::INJECT_DESCRIPTOR_SIGNAL_FAILURE.set(true);
+            if mode == "signal-sync" {
+                host.execute(&[detached.host()]);
+            } else {
+                host.execute_late(vec![detached], vec![0]);
+            }
+            panic!("unconfirmed signal returned");
+        }
+    }
+
+    #[test]
+    fn same_heap_submission_is_starvation_resistant_under_four_producers() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+        let gate = Arc::new(super::DescriptorGate::new(401));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bar = Arc::new(Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let g = Arc::clone(&gate);
+            let s = Arc::clone(&stop);
+            let b = Arc::clone(&bar);
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                while !s.load(Ordering::Relaxed) {
+                    let _w = g.begin_write();
+                }
+            }));
+        }
+        bar.wait();
+        let t0 = Instant::now();
+        for _ in 0..25 {
+            super::send_with_descriptor_gates(&[Arc::clone(&gate)], 0, || Ok(())).unwrap();
+        }
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "25 same-heap submissions under 4 producers must complete without starvation (took {elapsed:?})"
+        );
+        assert_eq!(gate.submit_epoch(), 25);
+    }
+
+    #[test]
+    fn stalled_producer_triggers_bounded_submission_timeout_failure() {
+        if !failure_child("gate-timeout") {
+            return;
+        }
+        use std::sync::{Arc, atomic::Ordering};
+        super::GATE_TIMEOUT_MS.store(80, Ordering::Release);
+        super::on_failure(|reason| {
+            assert!(
+                reason.contains("descriptor submission timed out"),
+                "unexpected failure reason: {reason}"
+            );
+            std::process::exit(73);
+        });
+        let gate = Arc::new(super::DescriptorGate::new(501));
+        let _stalled = gate.begin_write();
+        let _ = super::send_with_descriptor_gates(&[Arc::clone(&gate)], 1, || Ok(()));
+        panic!("expected bounded timeout failure");
     }
 
     static COMPLETION_WORD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -117,11 +117,11 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Upload>>,
+    uploads: std::sync::Arc<std::sync::Mutex<Vec<Upload>>>,
     #[cfg(windows)]
-    host: Option<crate::host::HostList>,
+    host: Option<std::sync::Arc<crate::host::HostList>>,
     #[cfg(windows)]
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::sync::Arc<std::sync::Mutex<crate::draw::State>>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     #[cfg(windows)]
@@ -141,7 +141,7 @@ struct List {
 #[cfg(windows)]
 struct Part {
     waits: Vec<ValueWait>,
-    host: crate::host::HostList,
+    host: std::sync::Arc<crate::host::HostList>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -166,23 +166,6 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     if let Some(started) = started {
         crate::copystep::list_call(at, started.elapsed().as_nanos() as u64);
         crate::copystat::recorded(started);
-    }
-}
-
-/// The submission of `lists` has run: each gives its descriptor tables'
-/// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
-/// keeps them: its state goes with its last part.
-#[cfg(windows)]
-pub(crate) fn tables_done(lists: &[This]) {
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        // SAFETY: the title passes our lists.
-        let list = unsafe { &*this.cast::<List>() };
-        if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
-        }
     }
 }
 
@@ -222,18 +205,19 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    unsafe { (*this.cast::<List>()).host.as_deref() }
 }
 
-/// The host side of a submitted list, taken from it: a queue that waits
-/// for a fence runs it later, and the title may reset the list meanwhile.
-/// With it go the upload memory and the dynamic descriptor slots its
-/// commands name, kept until it has run.
+/// The host side of a submitted list, shared by `Arc` with the guest `List`:
+/// a queue that waits for a fence or runs asynchronously keeps the recorded
+/// `HostList`, uploads, and dynamic descriptor slots alive until confirmed GPU
+/// completion even if the guest calls `Reset()`, while leaving the closed
+/// guest `List` intact if the guest legally submits it again without `Reset()`.
 #[cfg(windows)]
 pub(crate) struct Detached {
-    host: crate::host::HostList,
-    _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    host: std::sync::Arc<crate::host::HostList>,
+    _uploads: std::sync::Arc<std::sync::Mutex<Vec<Upload>>>,
+    _state: std::sync::Arc<std::sync::Mutex<crate::draw::State>>,
 }
 
 #[cfg(windows)]
@@ -242,7 +226,11 @@ impl Detached {
     pub(crate) fn synthetic(host: &crate::host::Host) -> Self {
         let list = host.new_list().unwrap();
         list.close();
-        Self { host: list, _state: Default::default(), _uploads: Vec::new() }
+        Self {
+            host: std::sync::Arc::new(list),
+            _state: Default::default(),
+            _uploads: Default::default(),
+        }
     }
 
     pub(crate) fn host(&self) -> &crate::host::HostList {
@@ -250,9 +238,12 @@ impl Detached {
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
-    /// has completed, without waiting for the full `bury_lag` allocator delay.
+    /// has completed, if and only if no guest `List` or other in-flight
+    /// submission still shares this recording.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        if std::sync::Arc::strong_count(&self._state) == 1 {
+            self._state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+        }
     }
 }
 
@@ -321,9 +312,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         return;
     }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
+        // The descriptor slots and the upload memory its commands named (freed
+        // only when this was the last owner — i.e., the guest already reset or
+        // dropped the list and no other submission shares this recording).
         drop(_state);
         drop(_uploads);
+        let Ok(host) = std::sync::Arc::try_unwrap(host) else {
+            continue;
+        };
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
@@ -434,7 +430,7 @@ fn cut(this: This, wait: ValueWait) {
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
     }
-    if let Some(done) = list.host.replace(fresh) {
+    if let Some(done) = list.host.replace(std::sync::Arc::new(fresh)) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
     }
@@ -479,64 +475,41 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // The lists taken: where its one host list is (entry, place), or none
-    // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
-            match at {
-                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
-                _ => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!("a list named twice by a submission that waits for memory values runs once")
-                    });
-                }
-            }
-            continue;
-        }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        // into it until the title resets it. Clone `Arc`s so the closed list
+        // remains intact for legal repeated submissions without `Reset()`.
+        let list = unsafe { &*this.cast::<List>() };
+        let Some(host) = list.host.as_ref().map(std::sync::Arc::clone) else {
             continue;
         };
-        let earlier = std::mem::take(&mut list.earlier);
-        let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let single = earlier.is_empty() && gate.is_empty();
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
+        let uploads = std::sync::Arc::clone(&list.uploads);
+        let state = std::sync::Arc::clone(&list.state);
+        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = list
+            .earlier
+            .iter()
             .map(|part| {
                 (
-                    part.waits,
+                    part.waits.clone(),
                     Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: Default::default(),
+                        host: std::sync::Arc::clone(&part.host),
+                        _uploads: std::sync::Arc::clone(&uploads),
+                        _state: std::sync::Arc::clone(&state),
                     },
                 )
             })
             .collect();
         pieces.push((
-            gate,
+            list.gate.clone(),
             Detached {
                 host,
                 _uploads: uploads,
                 _state: state,
             },
         ));
-        let mut last = None;
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
@@ -546,9 +519,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
-            last = Some((entry, place));
         }
-        seen.push((this, if single { last } else { None }));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -570,23 +541,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
-        let list = this.cast_mut().cast::<List>();
+        let list = this.cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title resets it. Clone `Arc`s so the closed list
+        // remains intact for legal repeated submissions without `Reset()`.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).host.as_ref().map(std::sync::Arc::clone) else {
                 continue;
             };
-            let uploads =
-                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            let uploads = std::sync::Arc::clone(&(*list).uploads);
+            let state = std::sync::Arc::clone(&(*list).state);
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -702,7 +666,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(list) => Some(std::sync::Arc::new(list)),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
                 None
@@ -712,7 +676,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            std::sync::Arc::new(std::sync::Mutex::new(state))
         },
         #[cfg(windows)]
         earlier: Vec::new(),
@@ -766,25 +730,34 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|&(list, _)| list != this as usize);
-    // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    // The parts of a recording that was cut and never submitted go with it
-    // (a submission takes the parts it runs).
+    // Replace the list's owned recording state (`uploads`, `state`, `host`) so
+    // any in-flight `Detached` submission keeps its `Arc`s alive until confirmed
+    // GPU completion, while if no submission is in flight the old `State` drops
+    // here (releasing its dynamic descriptor slots) and `HostList` is reset in
+    // place.
+    // SAFETY: the title passes one of our lists, and neither records into it
+    // nor submits it during its reset.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.uploads = Default::default();
     #[cfg(windows)]
     {
-        // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        let mut next_state = crate::draw::State::default();
+        next_state.reset(pipeline);
+        list.state = std::sync::Arc::new(std::sync::Mutex::new(next_state));
+        if let Some(old_host) = list.host.take() {
+            match std::sync::Arc::try_unwrap(old_host) {
+                Ok(host) => {
+                    host.reset();
+                    list.host = Some(std::sync::Arc::new(host));
+                }
+                Err(_) => {
+                    list.host = fresh_list().map(std::sync::Arc::new);
+                }
+            }
+        }
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
@@ -2356,7 +2329,7 @@ fn value_written(this: This, address: u64, value: u64) {
             return;
         };
         current.close();
-        if let Some(done) = list.host.replace(fresh) {
+        if let Some(done) = list.host.replace(std::sync::Arc::new(fresh)) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
             let waits = std::mem::take(&mut list.gate);
@@ -2664,4 +2637,220 @@ pub(crate) mod tests {
         host_list.reset();
         assert_eq!(weak.each_ref().map(|r| r.strong_count()), owners.map(|n| n - 1));
     }
+
+    /// P2-2: A closed guest command list may legally be submitted more than
+    /// once without `Reset()`. Completing the first submission must not strip
+    /// the guest list's `HostList` or release its dynamic descriptor slots
+    /// while the list remains un-reset; and calling `Reset()` while a second
+    /// submission is still in flight must leave the in-flight submission
+    /// owning its `HostList` and dynamic slots until that submission retires.
+    #[cfg(windows)]
+    #[test]
+    fn repeated_closed_recording_copies_each_submission_value() {
+        use std::sync::{Arc, Mutex};
+        if std::env::var_os("SCARLETT_REPLAY_FIXTURE").is_none() {
+            // A child owns its device, settings and deadline. An unexpected
+            // blocked wait cannot stall the workspace harness.
+            let name = std::thread::current().name().unwrap().to_owned();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+                .env("SCARLETT_REPLAY_FIXTURE", "1").env("VICTORY_D3D12_WARP", "1")
+                .env("VICTORY_LATE_WAIT", "1").env("VICTORY_RELAY", "0")
+                .stdout(std::process::Stdio::null()).spawn().unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    if status.code() == Some(77) {
+                        eprintln!("VICTORY_UNAVAILABLE: WARP host device required for numerical replay");
+                        return;
+                    }
+                    assert!(status.success(), "replay fixture exited {status}");
+                    return;
+                }
+                if std::time::Instant::now() >= until {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("replay fixture timed out");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        let Some(device) = crate::host::host() else { std::process::exit(77) };
+        let null = std::ptr::null();
+        let (mut allocator, mut guest) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut guest), S_OK);
+        let list = host_list(guest).unwrap();
+        let (upload, mapped) = list.upload(device, 4).unwrap();
+        let back = device.read_back_buffer(4).unwrap();
+        let mut word = Box::new(0u32);
+        let dest = std::ptr::from_mut(&mut *word) as usize;
+        let mapped = mapped as usize;
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let previous = observations.clone();
+        list.defer_host(move || {
+            let mut values = previous.lock().unwrap();
+            // All callbacks run under the submit lock. Only the fixture lands
+            // flights. This source is updated after each prior copy-back.
+            values.push(unsafe { (dest as *const u32).read() });
+            unsafe { (mapped as *mut u32).write(0x1234_0000 + values.len() as u32) };
+        });
+        unsafe { list.list.CopyBufferRegion(&back, 0, &upload, 0, 4) };
+        list.defer_read_back(back, dest as *mut u8, [4, 1, 4]);
+        assert_eq!(close(guest), S_OK);
+        device.execute(&[list, list]);
+        assert_eq!(*word, 0x1234_0002);
+        let (first, order) = detach(&[guest]);
+        device.execute_late(first, order);
+        let (second, order) = detach(&[guest]);
+        device.execute_late(second, order);
+        assert_eq!(reset(guest, allocator, null), S_OK);
+        crate::host::settle_for_fence();
+        assert_eq!(*word, 0x1234_0004);
+        assert_eq!(*observations.lock().unwrap(), [0, 0x1234_0001, 0x1234_0002, 0x1234_0003]);
+        let release = |o| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(guest), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repeated_submission_without_reset_preserves_host_list_and_dynamic_slots() {
+        let _host = crate::host::host().expect("WARP host device");
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+
+        // Create a shader-visible view heap and reserve a dynamic slot range
+        // owned by `list`'s draw state.
+        let heap = crate::descriptor::test_shader_visible_heap(false, 16);
+        let heap_id = crate::descriptor::heap(heap).id();
+        let host_heap = crate::descriptor::heap(heap).host().expect("host view heap");
+        let free_initial = host_heap.dynamic_free();
+        let first = host_heap.dynamic(4).expect("dynamic slot reservation");
+        assert_eq!(host_heap.dynamic_free(), free_initial - 4);
+        {
+            // SAFETY: `list` is one of our `List` instances.
+            let state = unsafe { &(*list.cast::<List>()).state };
+            state.lock().unwrap().test_track_dynamic(heap_id, first, 4);
+        }
+        assert_eq!(close(list), S_OK);
+
+        // Submission #1: detach, complete, and recycle while `list` is NOT reset.
+        let (mut sub1, order1) = detach(&[list]);
+        assert_eq!(order1, vec![0]);
+        assert_eq!(sub1.len(), 1);
+        let host_ptr_1 = std::sync::Arc::as_ptr(&sub1[0].host) as usize;
+        for d in &mut sub1 {
+            d.release_tables();
+        }
+        recycle(sub1, &order1);
+
+        // Dynamic slots must NOT have been freed while `list` is still closed
+        // and legally re-submittable without `Reset()`.
+        assert_eq!(
+            host_heap.dynamic_free(),
+            free_initial - 4,
+            "completing submission #1 must not free dynamic slots of an un-reset list"
+        );
+
+        // Submission #2 of the SAME closed list without `Reset()` must receive
+        // the exact same `HostList`.
+        let (mut sub2, order2) = detach(&[list]);
+        assert_eq!(order2, vec![0]);
+        assert_eq!(sub2.len(), 1);
+        let host_ptr_2 = std::sync::Arc::as_ptr(&sub2[0].host) as usize;
+        assert_eq!(
+            host_ptr_1, host_ptr_2,
+            "repeated submission without Reset() must reuse the recorded HostList"
+        );
+
+        // Calling `Reset()` while submission #2 is still in flight must give
+        // `list` a new `HostList` and must NOT free submission #2's dynamic slots.
+        assert_eq!(reset(list, allocator, null), S_OK);
+        let host_ptr_after_reset = unsafe {
+            (*list.cast::<List>())
+                .host
+                .as_ref()
+                .map(|h| std::sync::Arc::as_ptr(h) as usize)
+                .unwrap()
+        };
+        assert_ne!(
+            host_ptr_after_reset, host_ptr_2,
+            "Reset() while a submission is in flight must not reuse the in-flight HostList"
+        );
+        assert_eq!(
+            host_heap.dynamic_free(),
+            free_initial - 4,
+            "Reset() must not free dynamic slots while submission #2 is still in flight"
+        );
+
+        // Now complete and recycle submission #2: dynamic slots must be released
+        // and the dynamic free count must return to `free_initial`.
+        for d in &mut sub2 {
+            d.release_tables();
+        }
+        recycle(sub2, &order2);
+        assert_eq!(
+            host_heap.dynamic_free(),
+            free_initial,
+            "dynamic slots must be returned once the list is reset and all in-flight submissions complete"
+        );
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+        assert_eq!(release(heap), 0);
+    }
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_create_allocator() -> This {
+    let mut allocator = std::ptr::null();
+    assert_eq!(
+        create_allocator(std::ptr::null(), 0, &ALLOCATOR_IIDS[0], &mut allocator),
+        S_OK
+    );
+    allocator
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_create_list(allocator: This) -> This {
+    let mut list = std::ptr::null();
+    assert_eq!(
+        create_list(std::ptr::null(), 0, 0, allocator, std::ptr::null(), &LIST_IIDS[1], &mut list),
+        S_OK
+    );
+    list
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_track_list_dynamic(list: This, heap_id: u64, first: u32, n: u32) {
+    // SAFETY: `list` is one of our `List` instances.
+    let state = unsafe { &(*list.cast::<List>()).state };
+    state.lock().unwrap().test_track_dynamic(heap_id, first, n);
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_close(list: This) {
+    assert_eq!(close(list), S_OK);
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_reset(list: This, allocator: This) -> crate::object::HRESULT {
+    reset(list, allocator, std::ptr::null())
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_allocate_upload(list: This, size: u64, alignment: u64) -> *mut u8 {
+    allocate_upload(list, size, alignment)
 }

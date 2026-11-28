@@ -52,6 +52,9 @@ pub(crate) struct Heap {
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
     memory: Option<Memory>,
+    /// Monotonic heap generation ID (P2-5) preventing raw-pointer ABA when
+    /// releasing dynamic slots or updating deferred constant slots.
+    id: u64,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
@@ -65,12 +68,19 @@ pub(crate) struct Heap {
     written: Option<crate::watch::Tracked>,
 }
 
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }
 }
 
 impl Heap {
+    /// Monotonic unique ID of this heap instance (never reused across `Heap::drop`).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -130,12 +140,12 @@ const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
-/// start, end, heap.
+/// start, end, heap pointer, monotonic heap ID.
 #[cfg(windows)]
 ///
 /// Held shared while a heap found here is used (by every thread that writes
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize, u64)>> = std::sync::RwLock::new(Vec::new());
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
@@ -143,9 +153,9 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 #[cfg(windows)]
 fn mirror(handle: u64) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(&(_, _, at)) = heaps
+    let Some(&(_, _, at, _)) = heaps
         .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
+        .find(|&&(start, end, _, _)| (start..end).contains(&handle))
     else {
         return;
     };
@@ -205,10 +215,39 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// Whether any shader-visible heap has deferred live-slot overwrites waiting
+/// for in-flight GPU work to settle (P2-4).
+#[cfg(windows)]
+static DEFERRED_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
 pub(crate) struct SyncedHeaps(Option<u64>);
+
+#[cfg(windows)]
+impl SyncedHeaps {
+    /// Waits for the begun heap sync round and returns `true` if any live
+    /// shader-visible descriptor overwrites were deferred because GPU work was
+    /// in flight (P2-4).
+    pub(crate) fn finish(mut self) -> bool {
+        self.wait();
+        DEFERRED_SYNC.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn wait(&mut self) {
+        let Some(mine) = self.0.take() else {
+            return;
+        };
+        let began = std::time::Instant::now();
+        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while rounds.1 < mine {
+            rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(rounds);
+        SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
@@ -253,6 +292,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     last = std::time::Instant::now();
                     Over
                 });
+                // P2-4: never run speculative `sync_early` passes while
+                // asynchronous GPU work is in flight; wait for an explicit
+                // submission sync or idle GPU.
+                if !asked && crate::host::has_in_flight_work() {
+                    continue;
+                }
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 let _ = std::panic::catch_unwind(sync_heaps);
@@ -275,16 +320,35 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
 #[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
-        let Some(mine) = self.0 else {
-            return;
+        self.wait();
+    }
+}
+
+/// Flushes live shader-visible descriptor overwrites that were deferred by
+/// [`sync_heaps`] while GPU flights were in flight (P2-4). Call only after
+/// in-flight GPU work has settled.
+#[cfg(windows)]
+pub(crate) fn flush_deferred_heaps() {
+    if !DEFERRED_SYNC.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, _, at, _) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(host), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
+            continue;
         };
-        let began = std::time::Instant::now();
-        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-        while rounds.1 < mine {
-            rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+        let step = u64::from(step);
+        let deferred = host.take_deferred_sync();
+        if deferred.is_empty() {
+            continue;
         }
-        drop(rounds);
-        SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::land::each_view(true, deferred.len().div_ceil(SYNC_AT_A_TIME), &|n| {
+            for &index in deferred.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
+                host.mirror(index, start + u64::from(index) * step, false);
+            }
+        });
     }
 }
 
@@ -311,8 +375,9 @@ pub(crate) fn sync_heaps() {
     let mut kinds = [0u64; 5];
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
+    let in_flight = crate::host::has_in_flight_work();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(start, end, at) in heaps.iter() {
+    for &(start, end, at, _) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
         let (Some(host), Some(written), Some(step)) =
@@ -332,6 +397,11 @@ pub(crate) fn sync_heaps() {
             for &index in before.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
+                } else if in_flight && !host.shows_none(index) {
+                    // P2-4: defer overwriting an already-mirrored live slot until
+                    // in-flight GPU work completes.
+                    host.defer_sync(index);
+                    DEFERRED_SYNC.store(true, std::sync::atomic::Ordering::Release);
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
@@ -457,7 +527,14 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(SYNC_AT_A_TIME), &|n| {
             for &index in make.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
+                if in_flight && !host.shows_none(index) {
+                    // P2-4: defer overwriting an already-mirrored live slot until
+                    // in-flight GPU work completes.
+                    host.defer_sync(index);
+                    DEFERRED_SYNC.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
             }
         });
         spent[2] += since(began);
@@ -590,7 +667,7 @@ fn changed_slots(
 /// The biggest there is. `VICTORY_LENT_HEAP=0`: none, such a dispatch is
 /// dropped, as before.
 #[cfg(windows)]
-pub(crate) fn lent_heap() -> Option<usize> {
+pub(crate) fn lent_heap() -> Option<object::GuestRef> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
         return None;
@@ -599,29 +676,29 @@ pub(crate) fn lent_heap() -> Option<usize> {
     heaps
         .iter()
         // SAFETY: registered heaps are live (removed when dropped).
-        .map(|&(_, _, h)| (h, unsafe { &*(h as *const Heap) }))
+        .map(|&(_, _, h, _)| (h, unsafe { &*(h as *const Heap) }))
         .filter(|(_, heap)| !heap.samplers() && heap.host.get().is_some())
         .max_by_key(|(_, heap)| heap.desc.count)
-        .map(|(h, _)| h)
+        .and_then(|(h, _)| object::GuestRef::acquire(h as This))
 }
 
 /// `f` of the title heap at `heap`, if that heap still exists; it stays
 /// until `f` is done.
 #[cfg(windows)]
-pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T> {
+pub(crate) fn with_heap<T>(heap_id: u64, f: impl FnOnce(&Heap) -> T) -> Option<T> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     // SAFETY: registered heaps are live (removed when dropped).
-    heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
+    heaps.iter().find(|entry| entry.3 == heap_id).map(|entry| f(unsafe { &*(entry.2 as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
+/// Gives back dynamic slots of the host heap behind the title heap with
+/// monotonic `heap_id`, if that exact heap instance still exists (P2-5).
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap_id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if let Some(&(_, _, h, _)) = heaps.iter().find(|&&(_, _, _, id)| id == heap_id)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(h as *const Heap) }.host.get()
     {
         host.release(first, n);
     }
@@ -635,39 +712,30 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     let host = heaps
         .iter()
         // SAFETY: registered heaps are live (removed when dropped).
-        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+        .map(|&(_, _, at, _)| unsafe { &*(at as *const Heap) })
         .filter(|heap| !heap.samplers())
         .filter_map(|heap| heap.host.get())
         .max_by_key(|host| host.count())?;
     Some(f(host))
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// Makes dynamic slot `index` of the host heap behind the title heap with
+/// monotonic `heap_id`, if that exact heap instance still exists (P2-5), the
+/// constant buffer view of `size` bytes of `buffer` at `gpu`.
 #[cfg(windows)]
 pub(crate) fn constant_slot(
-    heap: usize,
+    heap_id: u64,
     index: u32,
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     gpu: u64,
     size: u32,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if let Some(&(_, _, h, _)) = heaps.iter().find(|&&(_, _, _, id)| id == heap_id)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(h as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Heap {
-    fn drop(&mut self) {
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
     }
 }
 
@@ -682,8 +750,32 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
     increment(kind).unwrap_or(0)
 }
 
-/// What our render target views hold: the resource and the view
-/// description, turned into a host view when a command uses them.
+/// Live RTV/DSV resource registry: maps a live guest resource pointer (`usize`)
+/// to a monotonic generation ID so `RtvRecord`s are invalidated when
+/// [`forget`] runs and cannot suffer raw-pointer ABA on address reuse (P3-2).
+static RTV_RESOURCES: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<usize, u64>>> =
+    std::sync::OnceLock::new();
+static NEXT_RTV_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn rtv_resources() -> &'static std::sync::RwLock<std::collections::HashMap<usize, u64>> {
+    RTV_RESOURCES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn rtv_generation_for(resource: This) -> u64 {
+    if resource.is_null() {
+        return 0;
+    }
+    let key = resource as usize;
+    if let Some(&gen_id) = rtv_resources().read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return gen_id;
+    }
+    let mut map = rtv_resources().write().unwrap_or_else(|e| e.into_inner());
+    *map.entry(key)
+        .or_insert_with(|| NEXT_RTV_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What our render target views hold: the resource, its live generation, and
+/// the view description, turned into a host view when a command uses them.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct RtvRecord {
@@ -691,18 +783,19 @@ pub(crate) struct RtvRecord {
     described: u32,
     pub(crate) resource: This,
     desc: [u32; 6],
+    generation: u64,
 }
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
     /// All the view it records is made from: records with equal keys have
-    /// equal views (of the same host texture).
+    /// equal views (of the same host texture and resource generation).
     #[cfg(windows)]
-    pub(crate) fn key(&self) -> (usize, [u32; 7]) {
+    pub(crate) fn key(&self) -> (usize, u64, [u32; 7]) {
         let mut words = [self.described; 7];
         words[1..].copy_from_slice(&self.desc);
-        (self.resource as usize, words)
+        (self.resource as usize, self.generation, words)
     }
 
     /// The view description in the host's type (the same layout).
@@ -748,6 +841,17 @@ impl RtvRecord {
     }
 }
 
+// Copy only the record bytes under this lock. Never hold it across device
+// calls, mirror work, final Release, or a queue wait.
+static RECORD_BYTES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Safety: handle addresses a live descriptor with initialized bytes valid for T.
+pub(crate) unsafe fn read_record<T: Copy>(handle: u64) -> T {
+    let _bytes = RECORD_BYTES.read().unwrap_or_else(|e| e.into_inner());
+    // The descriptor caller owns readable storage of the requested layout.
+    unsafe { (handle as *const T).read_unaligned() }
+}
+
 /// Device method: records the view at `handle` (descriptor memory).
 pub(crate) extern "system" fn create_rtv(
     _: This,
@@ -755,33 +859,36 @@ pub(crate) extern "system" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    write_target(resource, desc, handle, RTV_TAG);
+}
+
+fn write_target(resource: This, desc: *const [u32; 6], handle: u64, tag: u32) {
     if handle == 0 {
         return;
     }
     // SAFETY: the title passes a description or null.
     let described = unsafe { desc.as_ref() };
+    let generation = rtv_generation_for(resource);
     let record = RtvRecord {
-        tag: RTV_TAG,
+        tag,
         described: u32::from(described.is_some()),
         resource,
         desc: described.copied().unwrap_or_default(),
+        generation,
     };
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
+    let _bytes = RECORD_BYTES.write().unwrap_or_else(|e| e.into_inner());
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
 }
 
 /// Device method: a depth view, recorded as render target views are.
 pub(crate) extern "system" fn create_dsv(
-    this: This,
+    _: This,
     resource: This,
     desc: *const [u32; 6],
     handle: u64,
 ) {
-    create_rtv(this, resource, desc, handle);
-    if handle != 0 {
-        // SAFETY: just written by `create_rtv`.
-        unsafe { (handle as *mut u32).write_unaligned(DSV_TAG) };
-    }
+    write_target(resource, desc, handle, DSV_TAG);
 }
 const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
@@ -1194,7 +1301,7 @@ pub(crate) fn make_waiting() {
             // there.)
             // (The heap stays while the lock is held: `mirror`.)
             let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+            let Some(&(_, _, at, _)) = heaps.iter().find(|&&(start, end, _, _)| (start..end).contains(&handle)) else {
                 continue;
             };
             // SAFETY: a registered heap, live while the lock is held.
@@ -1219,13 +1326,34 @@ fn record(handle: u64, view: View) {
     }
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    {
+        let _bytes = RECORD_BYTES.write().unwrap_or_else(|e| e.into_inner());
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    }
     #[cfg(windows)]
     mirror(handle);
 }
 
+/// Monotonic generation bumped whenever a host descriptor slot is unmade,
+/// a guest resource is forgotten, or a shader-visible heap is dropped.
+/// Checked by `draw::State` memoization so stale memos never span heap or
+/// resource generations.
+static DESCRIPTOR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn descriptor_generation() -> u64 {
+    DESCRIPTOR_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn bump_descriptor_generation() {
+    DESCRIPTOR_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    rtv_resources()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&resource);
     #[cfg(windows)]
     WAITING
         .lock()
@@ -1233,6 +1361,7 @@ pub(crate) fn forget(resource: usize) {
         .remove(&resource);
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
+        bump_descriptor_generation();
         return;
     };
     for i in entries {
@@ -1249,6 +1378,7 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    bump_descriptor_generation();
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1266,14 +1396,43 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn owned_view_at(i: u32, generation: u32) -> Option<(View, [Option<object::GuestRef>; 2])> {
+    if generation >> KIND_SHIFT != 0 {
+        return Some((view_at(i, generation)?, [None, None]));
+    }
+    let views = views_read();
+    let (view, current) = views.list.get(i as usize)?;
+    if *current != generation { return None; }
+    let view = view.clone();
+    let resources = view.resources();
+    let owners = resources.map(|r| (r != 0).then(|| object::GuestRef::acquire(r as This)).flatten());
+    drop(views);
+    resources.iter().zip(&owners).all(|(&r, owner)| r == 0 || owner.is_some()).then_some((view, owners))
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let words = unsafe { read_record::<[u32; 3]>(handle) };
     (words[0] == VIEW_TAG).then_some(words)
+}
+
+pub(crate) struct TargetRecord {
+    record: RtvRecord,
+    owner: Option<object::GuestRef>,
+}
+
+impl std::ops::Deref for TargetRecord {
+    type Target = RtvRecord;
+    fn deref(&self) -> &RtvRecord { &self.record }
+}
+
+impl TargetRecord {
+    pub(crate) fn take_owner(&mut self) -> Option<object::GuestRef> { self.owner.take() }
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -1282,7 +1441,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = unsafe { read_record::<[u32; 3]>(handle) };
     if tag != VIEW_TAG {
         return None;
     }
@@ -1377,6 +1536,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     };
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        let bytes = RECORD_BYTES.write().unwrap_or_else(|e| e.into_inner());
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
@@ -1387,6 +1547,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
+        drop(bytes);
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
@@ -1446,22 +1607,33 @@ pub(crate) extern "system" fn copy(
 }
 
 /// The view recorded at `handle`, if one is.
-pub(crate) fn rtv_record(handle: u64) -> Option<RtvRecord> {
+pub(crate) fn rtv_record(handle: u64) -> Option<TargetRecord> {
     tagged_record(handle, RTV_TAG)
 }
 
 /// The depth view recorded at `handle`, if one is.
-pub(crate) fn dsv_record(handle: u64) -> Option<RtvRecord> {
+pub(crate) fn dsv_record(handle: u64) -> Option<TargetRecord> {
     tagged_record(handle, DSV_TAG)
 }
 
-fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
+fn tagged_record(handle: u64, tag: u32) -> Option<TargetRecord> {
     if handle == 0 {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let record = unsafe { (handle as *const RtvRecord).read_unaligned() };
-    (record.tag == tag).then_some(record)
+    let record = unsafe { read_record::<RtvRecord>(handle) };
+    if record.tag != tag {
+        return None;
+    }
+    if record.resource.is_null() {
+        return (record.generation == 0).then_some(TargetRecord { record, owner: None });
+    }
+    let live = rtv_resources().read().unwrap_or_else(|e| e.into_inner());
+    if live.get(&(record.resource as usize)) != Some(&record.generation) {
+        return None;
+    }
+    let owner = object::GuestRef::acquire(record.resource)?;
+    Some(TargetRecord { record, owner: Some(owner) })
 }
 
 /// Device method.
@@ -1500,11 +1672,13 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let id = NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
         start,
         memory,
+        id,
         #[cfg(windows)]
         host: std::sync::OnceLock::new(),
         #[cfg(windows)]
@@ -1518,7 +1692,7 @@ pub(crate) extern "system" fn create_heap(
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.push((start, start + size, at));
+        heaps.push((start, start + size, at, id));
     }
     #[cfg(not(windows))]
     let _ = visible;
@@ -1530,7 +1704,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Heap>(this)
+    object::release_registered::<Heap>(this, || {
+        #[cfg(windows)]
+        SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner()).retain(|entry| entry.2 != this as usize);
+        bump_descriptor_generation();
+    })
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
@@ -1925,5 +2103,196 @@ mod tests {
 
         let release = slot::<extern "system" fn(This) -> u32>(heap_ptr, 0x10);
         assert_eq!(release(heap_ptr), 0);
+    }
+
+    /// P2-4: While asynchronous GPU work is in flight, `sync_heaps` must not
+    /// overwrite already-mirrored live shader-visible descriptor slots in place;
+    /// it may populate previously-empty slots immediately, and must defer live
+    /// slot overwrites until in-flight GPU work settles and `flush_deferred_heaps`
+    /// runs.
+    #[cfg(windows)]
+    #[test]
+    fn in_flight_work_defers_live_slot_overwrite_without_blocking_empty_slots() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::host::FORCE_IN_FLIGHT.store(false, Ordering::Release);
+                DEFERRED_SYNC.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset;
+        let Some(_) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 16,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let host = heap(h).host().expect("host sampler heap");
+
+        let mut src_a = [0u64; 2];
+        let mut src_b = [0u64; 2];
+        let sampler_a = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+        let sampler_b = [0, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+        create_sampler(std::ptr::null(), &sampler_a, src_a.as_mut_ptr() as u64);
+        create_sampler(std::ptr::null(), &sampler_b, src_b.as_mut_ptr() as u64);
+
+        // Idle GPU: populate slot 5 with sampler A.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_a.as_ptr().cast::<u8>(), memory.cast::<u8>().add(5 * 16), 16);
+        }
+        sync_heaps();
+        assert!(host.made(5));
+        let key_a = host.test_made_key(5).expect("slot 5 must have key A");
+        assert_ne!(key_a, 0);
+
+        // Simulate in-flight GPU work: overwrite live slot 5 with sampler B and
+        // populate previously-empty slot 6 with sampler B.
+        crate::host::FORCE_IN_FLIGHT.store(true, Ordering::Release);
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_b.as_ptr().cast::<u8>(), memory.cast::<u8>().add(5 * 16), 16);
+            std::ptr::copy_nonoverlapping(src_b.as_ptr().cast::<u8>(), memory.cast::<u8>().add(6 * 16), 16);
+        }
+        sync_heaps();
+
+        // Previously-empty slot 6 must be mirrored immediately without stalling.
+        assert!(host.made(6), "empty slot 6 must mirror immediately while GPU work is in flight");
+        let key_b = host.test_made_key(6).expect("slot 6 must have key B");
+        assert_ne!(key_b, key_a);
+
+        // Live slot 5 must NOT have been mutated while GPU work is in flight.
+        assert_eq!(
+            host.test_made_key(5),
+            Some(key_a),
+            "live mirrored slot 5 must not be overwritten while GPU work is in flight"
+        );
+        assert!(host.test_deferred_sync_len() >= 1);
+        assert!(DEFERRED_SYNC.load(Ordering::Acquire));
+
+        // Once in-flight work settles, flushing deferred sync applies slot 5's update.
+        crate::host::FORCE_IN_FLIGHT.store(false, Ordering::Release);
+        flush_deferred_heaps();
+        assert_eq!(
+            host.test_made_key(5),
+            Some(key_b),
+            "flushing deferred overwrites after settle must update slot 5 to key B"
+        );
+        assert_eq!(host.test_deferred_sync_len(), 0);
+        assert!(!DEFERRED_SYNC.load(Ordering::Acquire));
+
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// P3-2: RTV and DSV records must be invalidated when the referenced guest
+    /// resource is destroyed (`forget`), must not suffer raw-pointer ABA if a
+    /// new resource reuses the same address, and must still accept typed null
+    /// RTV/DSV records.
+    #[test]
+    fn rtv_and_dsv_records_invalidate_on_resource_forget_without_aba() {
+        let null = std::ptr::null();
+        let mut rtv_slot_old = [0u64; 14];
+        let mut dsv_slot_old = [0u64; 14];
+        let mut rtv_slot_new = [0u64; 14];
+        let mut rtv_slot_null = [0u64; 14];
+        let h_rtv_old = rtv_slot_old.as_mut_ptr() as u64;
+        let h_dsv_old = dsv_slot_old.as_mut_ptr() as u64;
+        let h_rtv_new = rtv_slot_new.as_mut_ptr() as u64;
+        let h_rtv_null = rtv_slot_null.as_mut_ptr() as u64;
+
+        let desc = [28u32, 4, 0, 0, 0, 0];
+        let tex = crate::resource::test_uav_texture();
+        let tex_addr = tex as usize;
+        create_rtv(null, tex, &desc, h_rtv_old);
+        create_dsv(null, tex, &desc, h_dsv_old);
+        create_rtv(null, null, &desc, h_rtv_null);
+
+        let rec_rtv = rtv_record(h_rtv_old).expect("live RTV record must resolve");
+        let rec_dsv = dsv_record(h_dsv_old).expect("live DSV record must resolve");
+        assert_eq!(rec_rtv.resource as usize, tex_addr);
+        assert_eq!(rec_dsv.resource as usize, tex_addr);
+        assert!(rtv_record(h_rtv_null).is_some(), "typed null RTV must resolve");
+
+        let release = slot::<extern "system" fn(This) -> u32>(tex, 0x10);
+        assert_eq!(release(tex), 2);
+        let old_generation = rec_rtv.generation;
+        // Rotate the registry entry on the same *live allocation* to model
+        // address reuse without manufacturing a pointer to a freed object.
+        forget(tex_addr);
+        assert!(rtv_record(h_rtv_old).is_none());
+        assert!(dsv_record(h_dsv_old).is_none());
+        create_rtv(null, tex, &desc, h_rtv_new);
+        let rec_new = rtv_record(h_rtv_new).unwrap();
+        assert_ne!(old_generation, rec_new.generation);
+        assert!(rtv_record(h_rtv_old).is_none());
+        drop((rec_new, rec_rtv, rec_dsv));
+        assert!(rtv_record(h_rtv_new).is_none());
+        assert!(rtv_record(h_rtv_null).is_some());
+    }
+
+    /// P2-5: Dynamic descriptor release and deferred constant-slot updates must
+    /// be keyed by monotonic heap IDs rather than raw `Heap` pointers so that
+    /// dropping and recreating a heap cannot release or overwrite another heap's
+    /// live dynamic slots (ABA).
+    #[cfg(windows)]
+    #[test]
+    fn stale_heap_id_cannot_release_recreated_heap_dynamic_slots() {
+        let Some(_) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+
+        let heap_a = test_shader_visible_heap(false, 16);
+        let id_a = heap(heap_a).id();
+        let host_a = heap(heap_a).host().expect("host heap A");
+        let slot_a = host_a.dynamic(4).expect("dynamic slot on heap A");
+        assert_eq!(release(heap_a), 0);
+
+        // Recreate a new heap (which may even reuse the freed address of heap A).
+        let heap_b = test_shader_visible_heap(false, 16);
+        let id_b = heap(heap_b).id();
+        assert_ne!(id_a, id_b, "recreated heap must have a distinct monotonic ID");
+        let host_b = heap(heap_b).host().expect("host heap B");
+        let free_b_initial = host_b.dynamic_free();
+        let slot_b = host_b.dynamic(4).expect("dynamic slot on heap B");
+        assert_eq!(slot_b, slot_a, "fresh heap allocates the same starting dynamic index");
+        assert_eq!(host_b.dynamic_free(), free_b_initial - 4);
+
+        // Releasing using heap A's stale ID must NOT touch heap B's live dynamic slots.
+        release_dynamic(id_a, slot_a, 4);
+        assert_eq!(
+            host_b.dynamic_free(),
+            free_b_initial - 4,
+            "stale heap ID must not free dynamic slots in a recreated heap"
+        );
+
+        // Releasing using heap B's live ID succeeds cleanly.
+        release_dynamic(id_b, slot_b, 4);
+        assert_eq!(host_b.dynamic_free(), free_b_initial);
+        assert_eq!(release(heap_b), 0);
     }
 }

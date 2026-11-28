@@ -542,12 +542,14 @@ enum GivenRoot {
 pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
+    heap_owners: Vec<crate::object::GuestRef>,
     heaps: [usize; 2],
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
+    target_owners: Vec<crate::object::GuestRef>,
     targets: Vec<usize>,
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
@@ -559,8 +561,8 @@ pub(crate) struct State {
     /// whether a topology was set, the render target and depth handles, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
-    target_handles: Vec<u64>,
-    depth_handle: u64,
+    saved_rtvs: Vec<(Option<std::sync::Arc<crate::resource::HostTexture>>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
+    saved_dsv: Option<(std::sync::Arc<crate::resource::HostTexture>, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
     targets_set: bool,
     /// (fxceless a35c557, V1 visual fixes) The formats of the views [`State::set_targets`]
     /// bound on the host list: a draw's pipeline is one for them
@@ -601,31 +603,31 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// The dynamic slots the list holds: title heap, first, count; given
-    /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
-    /// Root SRVs bound as one-view tables in this list: (title heap, title
+    /// The dynamic slots the list holds: monotonic title heap ID (P2-5), first,
+    /// count; given back when the list has run, is reset or released.
+    dynamic: Vec<(u64, u32, u32)>,
+    /// Root SRVs bound as one-view tables in this list: (title heap ID, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(u64, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(u64, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
     /// (Fox T, `VICTORY_BIND_SAME`) What the last whole bind was made from,
-    /// and the tested-depth answer it left ([`BindKey`]).
-    last_bind: Option<(BindKey, (usize, bool))>,
+    /// the descriptor generation it saw, and the tested-depth answer it left ([`BindKey`]).
+    last_bind: Option<(BindKey, u64, (usize, bool))>,
     /// (Fox T, `VICTORY_TABLE_MEMO`) Table entries made readable in this
-    /// list, by what they are: the epoch the list had after it, and whether it
-    /// read the depth target the draw tests ([`State::entry_begin`]).
-    entry_memo: std::collections::HashMap<EntryKey, (u64, bool, Seen), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// list, by what they are: the epoch the list had after it, the descriptor
+    /// generation it saw, and whether it read the depth target the draw tests ([`State::entry_begin`]).
+    entry_memo: std::collections::HashMap<EntryKey, (u64, u64, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// (Fox T, `VICTORY_TABLE_MEMO`) Root views brought up to date in this
-    /// list: (address, kind) -> (epoch after, host address).
-    view_memo: std::collections::HashMap<(u64, u8), (u64, Option<u64>), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// list: (address, kind) -> (epoch after, descriptor generation, host address).
+    view_memo: std::collections::HashMap<(u64, u8), (u64, u64, Option<u64>), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// (Fox T, diagnostics) New tables' (slot count, descriptors' hash) in this list.
     #[cfg(feature = "diagnostics")]
     fresh_contents: std::collections::HashSet<(u32, u64)>,
@@ -643,74 +645,11 @@ type EntryKey = (u64, [u64; 4], ResourceType, bool, usize);
 enum EntryMemo {
     Off,
     Skip,
-    Do { key: EntryKey, hit: bool, epoch: u64, steps: usize, depth_before: (usize, bool), depth_hit: bool },
+    Do { key: EntryKey, dgen: u64, hit: bool, epoch: u64, steps: usize, depth_before: (usize, bool), depth_hit: bool },
 }
 
-/// (`VICTORY_TABLE_MEMO`) What a remembered entry's work depended on beyond
-/// the list: nothing (a buffer: its refresh is the list's); a texture and its
-/// host copy as it was (another copy, made since, is another entry: its first
-/// use in the list registers it, `HostList::transition`); or a texture placed
-/// in memory, found by the view's memory (`placed_texture`), and its copy.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Seen {
-    Nothing,
-    Texture(usize, usize),
-    Placed(usize, usize),
-}
-
-fn copy_of(r: usize) -> usize {
-    crate::resource::made_copy(r as This).map_or(0, |c| std::sync::Arc::as_ptr(&c) as usize)
-}
-
-/// What an entry of `view` is remembered with ([`Seen`]); `None`: not at all.
-fn memo_copy(view: &crate::descriptor::View) -> Option<Seen> {
-    use crate::descriptor::View;
-    let texture = |r: usize| -> Option<(usize, usize)> {
-        if crate::resource::buffer_bytes(r as This).is_some() { None } else { Some((r, copy_of(r))) }
-    };
-    // A view in another format over a texture the card writes: its texels
-    // are copied in when the source was written since the last copy
-    // (`crate::texture::alias`), which no change of the list's says.
-    let aliased = |r: usize| crate::resource::alias_of(r as This).is_some();
-    if let View::Shader(r, _) | View::Unordered(r, _, _) = view
-        && aliased(*r)
-    {
-        return None;
-    }
-    if let View::Placed(..) = view
-        && let Some(View::Shader(r, _) | View::Unordered(r, _, _)) = crate::descriptor::host::placed_texture(view)
-        && aliased(r)
-    {
-        return None;
-    }
-    match view {
-        View::Shader(r, _) | View::Unordered(r, _, _) => Some(texture(*r).map_or(Seen::Nothing, |(r, c)| Seen::Texture(r, c))),
-        View::Constant(..) => Some(Seen::Nothing),
-        View::Placed(..) => match crate::descriptor::host::placed_texture(view) {
-            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => Some(texture(r).map_or(Seen::Nothing, |(r, c)| Seen::Placed(r, c))),
-            Some(_) => None,
-            // A buffer in memory (its refresh is the list's), or unordered
-            // access to memory, which `readable` brings nothing for.
-            None => Some(Seen::Nothing),
-        },
-        _ => None,
-    }
-}
-
-/// Whether what a remembered entry at `handle` saw still stands.
-fn copy_stands(seen: Seen, handle: u64) -> bool {
-    match seen {
-        Seen::Nothing => true,
-        Seen::Texture(r, copy) => copy_of(r) == copy,
-        Seen::Placed(r, copy) => crate::descriptor::view(handle).is_some_and(|view| {
-            matches!(
-                crate::descriptor::host::placed_texture(&view),
-                Some(crate::descriptor::View::Shader(p, _) | crate::descriptor::View::Unordered(p, _, _)) if p == r
-            ) && copy_of(r) == copy
-        }),
-    }
-}
-
+// Only constant views carry no guest resource pointer or placed-texture
+// lookup that could change between memo publication and reuse.
 /// `VICTORY_TABLE_MEMO_SLOTS=1` (with `VICTORY_TABLE_MEMO`): the memo also for
 /// the slots of tables made afresh (listed views not known ready, views made
 /// from the title's).
@@ -1186,12 +1125,18 @@ impl State {
         self.fresh_tables.clear();
         self.entry_memo.clear();
         self.view_memo.clear();
+        self.last_bind = None;
         #[cfg(feature = "diagnostics")]
         self.fresh_contents.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_track_dynamic(&mut self, heap_id: u64, first: u32, n: u32) {
+        self.dynamic.push((heap_id, first, n));
     }
 }
 
@@ -1550,7 +1495,7 @@ pub(crate) fn dispatched() -> u64 {
 
 /// What a render target or depth view of the host is made from: the host
 /// texture, and [`crate::descriptor::RtvRecord::key`].
-type TargetKey = (usize, (usize, [u32; 7]));
+type TargetKey = (usize, (usize, u64, [u32; 7]));
 
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
@@ -1816,7 +1761,12 @@ impl State {
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                if let Some(owner) = crate::object::GuestRef::acquire(h) {
+                    self.heaps[usize::from(samplers)] = owner.address();
+                    if !self.heap_owners.iter().any(|h| h.address() == owner.address()) {
+                        self.heap_owners.push(owner);
+                    }
+                }
             }
         }
     }
@@ -1889,24 +1839,22 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
         self.targets_set = true;
+        self.target_owners.clear();
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
         // (fxceless a35c557) The formats of the host views, for the draws' pipelines.
         let mut formats = [0u32; 9];
         for &h in handles {
-            let Some(record) = crate::descriptor::rtv_record(h) else {
+            let Some(mut record) = crate::descriptor::rtv_record(h) else {
                 once!(
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
                 );
                 continue;
             };
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let Some(copy) = crate::resource::host_copy(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -1925,20 +1873,24 @@ impl State {
                 }
                 continue;
             };
+            let texture = &copy.texture;
             self.targets.push(record.resource as usize);
+            self.target_owners.extend(record.take_owner());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             if views.len() < 8 {
                 formats[views.len()] = bound_format(&texture, record.desc().map(|d| d.Format));
             }
             keys.push((texture.as_raw() as usize, record.key()));
-            views.push((Some(texture), record.desc()));
+            views.push((Some(copy), record.desc()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+        let dsv = crate::descriptor::dsv_record(depth).and_then(|mut record| {
+            let copy = crate::resource::host_copy(record.resource)?;
+            let texture = &copy.texture;
             self.depth = record.resource as usize;
+            self.target_owners.extend(record.take_owner());
             self.depth_state = depth_state(&texture, record.depth_desc().as_ref());
             formats[8] = bound_format(&texture, record.depth_desc().map(|d| d.Format));
             if crate::resource::depth_and_unordered(record.resource) {
@@ -1946,10 +1898,10 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some((texture, record))
+            Some((copy, record))
         });
         self.target_formats = formats;
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let now = (keys, dsv.as_ref().map(|(copy, record)| (copy.texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref() == Some(&now)
@@ -1957,8 +1909,19 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(&texture, record.depth_desc().as_ref()));
+        self.saved_rtvs = views;
+        self.saved_dsv = dsv.map(|(copy, record)| (copy, record.depth_desc()));
+        self.bind_saved_targets(host, list);
+    }
+
+    fn bind_saved_targets(&self, host: &crate::host::Host, list: &HostList) {
+        let rtvs: Vec<_> = self.saved_rtvs.iter().map(|(copy, desc)| {
+            let texture = copy.as_ref().map(|c| list.keep_texture(c.clone()));
+            host.rtv(texture.as_ref(), desc.as_ref())
+        }).collect();
+        let dsv = self.saved_dsv.as_ref().map(|(copy, desc)| {
+            host.dsv(&list.keep_texture(copy.clone()), desc.as_ref())
+        });
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2025,22 +1988,31 @@ impl State {
     /// draw anyway. The dynamic descriptor slots and the tables made in
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list is reset.
-    /// shortcut: the render target views are made again from the handles'
-    /// descriptors as they are now, not as they were when the title set
-    /// the targets (a descriptor rewritten in between names another view).
+    /// Each part pins the original target allocations and copies the saved view descriptions.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.given = [Vec::new(), Vec::new()];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        // P2-1: a cut list continues on a brand-new `HostList`, so it must
+        // start a fresh `recording` epoch for `HostHeap::make_listed_in` to
+        // independently pin every referenced resource on the new list.
+        self.recording = 0;
+        // P2-3: clear all per-list memoization caches across cut-list replay so
+        // the new `HostList` (starting at epoch 0) never inherits stale hits
+        // from the pre-cut list.
+        self.fresh_tables.clear();
+        self.entry_memo.clear();
+        self.view_memo.clear();
+        self.last_bind = None;
+        #[cfg(feature = "diagnostics")]
+        self.fresh_contents.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
-        self.host_targets = None;
-        if self.targets_set {
-            let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+        if self.targets_set && let Some(host) = crate::host::host() {
+            self.bind_saved_targets(host, list);
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
@@ -2524,11 +2496,14 @@ impl State {
         }
         // (Fox T, `VICTORY_BIND_SAME`) The same bind as the last one, with
         // nothing changed in the list since: nothing to record.
+        let bind_gen = crate::descriptor::descriptor_generation();
         let key = if bind_same() != 0 { self.bind_key(list, p, compute) } else { None };
         if let Some(k) = key {
+            let dgen = crate::descriptor::descriptor_generation();
             same_count(0);
-            if let Some((last, tested)) = self.last_bind
+            if let Some((last, last_gen, tested)) = self.last_bind
                 && last == k
+                && last_gen == dgen
             {
                 same_count(1);
                 if bind_same() == 1 {
@@ -2558,7 +2533,7 @@ impl State {
                 if ROOT_DIFFS.get() != 0 {
                     same_count(5);
                 }
-                self.remember_bind(list, p, compute, done);
+                self.remember_bind(list, p, compute, done, bind_gen);
                 return done;
             }
         } else if bind_same() != 0 {
@@ -2570,15 +2545,19 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let done = self.bind_rest(list, p, compute);
         if bind_same() != 0 {
-            self.remember_bind(list, p, compute, done);
+            self.remember_bind(list, p, compute, done, bind_gen);
         }
         done
     }
 
     /// (Fox T, `VICTORY_BIND_SAME`) After a whole bind: its key as the list
     /// is now (the bind's own changes included), and its tested-depth answer.
-    fn remember_bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool, done: bool) {
-        self.last_bind = if done { self.bind_key(list, p, compute).map(|k| (k, TESTED_DEPTH.get())) } else { None };
+    fn remember_bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool, done: bool, dgen: u64) {
+        self.last_bind = if done {
+            self.bind_key(list, p, compute).map(|k| (k, dgen, TESTED_DEPTH.get()))
+        } else {
+            None
+        };
     }
 
     /// (Fox T, `VICTORY_BIND_SAME`) The key of a bind of `p`, if its work
@@ -2716,6 +2695,7 @@ impl State {
                 );
                 return false;
             };
+            list.note_descriptor_gate(host_heap.gate());
             if is_sampler {
                 sampler_heap = Some(host_heap.heap.clone());
             } else {
@@ -2762,7 +2742,10 @@ impl State {
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
-            self.heaps[0] = heap;
+            self.heaps[0] = heap.address();
+            if !self.heap_owners.iter().any(|h| h.address() == heap.address()) {
+                self.heap_owners.push(heap);
+            }
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
@@ -3166,7 +3149,7 @@ impl State {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        let key = (heap.id(), address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -3245,7 +3228,7 @@ impl State {
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
         let key = (
-            std::ptr::from_ref(heap) as usize,
+            heap.id(),
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
         let (index, shadow) = match self.root_srv_slots.get(&key) {
@@ -3356,7 +3339,7 @@ impl State {
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
-            let at = std::ptr::from_ref(heap) as usize;
+            let at = heap.id();
             list.refreshes_coming(move || {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
@@ -3433,10 +3416,10 @@ impl State {
                 break;
             }
         }
-        let pending = host.take_pending_list_flips();
+        let pending = host.pending_list_flips();
         let mut promoted = 0usize;
         if !pending.is_empty() {
-            let this_list = (std::ptr::from_ref(list) as usize, list.epoch());
+            let this_list = list.recording_id();
             let sampled = UsedResource {
                 kind: ResourceType::Srv,
                 root: RootType::Table,
@@ -3452,14 +3435,13 @@ impl State {
                 if !host.slot_still_at(handle, key) {
                     continue;
                 }
-                let Some(view) = crate::descriptor::view(handle) else {
+                let Some((view, _owners)) = crate::descriptor::owned_view_at(key as u32, (key >> 32) as u32) else {
                     continue;
                 };
                 if let View::Placed(_, resource, desc) = &view {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                     let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                     if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
-                        host.restore_pending_list_flip(item);
                         continue;
                     }
                 }
@@ -3511,12 +3493,12 @@ impl State {
                                 crate::texture::unstage(resource);
                             }
                             if failed {
-                                host.restore_pending_list_flip(item);
                                 continue;
                             }
                         }
                     }
                 }
+                if !item.claim() { continue; }
                 if let Some(sync) = sync.as_deref_mut() {
                     sync.publish.push((index, handle, key));
                 } else {
@@ -4934,33 +4916,34 @@ impl State {
     /// changed in the list since; what it does then (its views, refreshes,
     /// texture states, twins) is all done, and every change bumps the epoch.
     fn entry_begin(&mut self, list: &HostList, handle: u64, kind: ResourceType) -> EntryMemo {
-        if table_memo() == 0 {
+        self.entry_begin_mode(list, handle, kind, table_memo())
+    }
+
+    fn entry_begin_mode(&mut self, list: &HostList, handle: u64, kind: ResourceType, mode: u8) -> EntryMemo {
+        if mode == 0 {
             return EntryMemo::Off;
         }
         // SAFETY: a descriptor slot in title memory, as `tables` reads it.
-        let bytes = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let bytes = unsafe { crate::descriptor::read_record::<[u64; 4]>(handle) };
         let tested = TESTED_DEPTH.get();
         let key = (handle, bytes, kind, STORES.get(), tested.0);
         let epoch = list.epoch();
+        let dgen = crate::descriptor::descriptor_generation();
         memo_count(0);
         let (hit, depth_hit) = match self.entry_memo.get(&key) {
             None => {
                 memo_count(9);
                 (false, false)
             }
-            Some(&(e, _, _)) if e != epoch => {
+            Some(&(e, g, _)) if e != epoch || g != dgen => {
                 memo_count(10);
                 (false, false)
             }
-            Some(&(_, depth, seen)) if copy_stands(seen, handle) => (true, depth),
-            Some(_) => {
-                memo_count(11);
-                (false, false)
-            }
+            Some(&(_, _, depth)) => (true, depth),
         };
         if hit {
             memo_count(1);
-            if table_memo() == 1 {
+            if mode == 1 {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
                 }
@@ -4968,12 +4951,12 @@ impl State {
             }
         }
         TESTED_DEPTH.set((tested.0, false));
-        EntryMemo::Do { key, hit, epoch, steps: list.deferred_steps(), depth_before: tested, depth_hit }
+        EntryMemo::Do { key, dgen, hit, epoch, steps: list.deferred_steps(), depth_before: tested, depth_hit }
     }
 
     /// (Fox T, `VICTORY_TABLE_MEMO`) After the entry of [`State::entry_begin`].
     fn entry_end(&mut self, list: &HostList, memo: EntryMemo, view: Option<&crate::descriptor::View>) {
-        let EntryMemo::Do { key, hit, epoch, steps, depth_before, depth_hit } = memo else {
+        let EntryMemo::Do { key, dgen, hit, epoch, steps, depth_before, depth_hit } = memo else {
             return;
         };
         let depth = TESTED_DEPTH.get().1;
@@ -5003,11 +4986,12 @@ impl State {
         if self.entry_memo.len() >= 1 << 16 {
             self.entry_memo.clear();
         }
-        match view.and_then(memo_copy) {
-            Some(seen) => {
-                self.entry_memo.insert(key, (list.epoch(), depth, seen));
+        if dgen != crate::descriptor::descriptor_generation() { return; }
+        match view {
+            Some(crate::descriptor::View::Constant(..)) => {
+                self.entry_memo.insert(key, (list.epoch(), dgen, depth));
             }
-            None => {
+            _ => {
                 memo_count(12);
                 self.entry_memo.remove(&key);
             }
@@ -5022,9 +5006,10 @@ impl State {
         }
         let key = (address, u8::from(srv));
         let epoch = list.epoch();
+        let dgen = crate::descriptor::descriptor_generation();
         memo_count(5);
-        let known = self.view_memo.get(&key).copied().filter(|&(e, _)| e == epoch);
-        if let Some((_, gpu)) = known {
+        let known = self.view_memo.get(&key).copied().filter(|&(e, g, _)| e == epoch && g == dgen);
+        if let Some((_, _, gpu)) = known {
             memo_count(6);
             if table_memo() == 1 {
                 return gpu;
@@ -5032,7 +5017,7 @@ impl State {
         }
         let steps = list.deferred_steps();
         let gpu = root_view(list, address, srv);
-        if let Some((_, was)) = known {
+        if let Some((_, _, was)) = known {
             if list.epoch() != epoch || list.deferred_steps() != steps {
                 memo_count(7);
             }
@@ -5043,7 +5028,7 @@ impl State {
         if self.view_memo.len() >= 1 << 14 {
             self.view_memo.clear();
         }
-        self.view_memo.insert(key, (list.epoch(), gpu));
+        self.view_memo.insert(key, (list.epoch(), dgen, gpu));
         gpu
     }
 
@@ -5056,15 +5041,16 @@ impl State {
             return false;
         }
         let epoch = list.epoch();
+        let dgen = crate::descriptor::descriptor_generation();
         memo_count(5);
-        let known = self.view_memo.get(&key).is_some_and(|&(e, _)| e == epoch);
+        let known = self.view_memo.get(&key).is_some_and(|&(e, g, _)| e == epoch && g == dgen);
         if !known {
             // The caller does it: a refresh and a declared write are steps
             // of their own, no change of the epoch.
             if self.view_memo.len() >= 1 << 14 {
                 self.view_memo.clear();
             }
-            self.view_memo.insert(key, (epoch, None));
+            self.view_memo.insert(key, (epoch, dgen, None));
             return false;
         }
         memo_count(6);
@@ -5274,13 +5260,19 @@ impl State {
             ts.lap(4);
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let table_gen = crate::descriptor::descriptor_generation();
+            if self.fresh_tables.get(&key).is_some_and(|t| t.dgen != table_gen) {
+                self.fresh_tables.remove(&key);
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
+                let dgen = crate::descriptor::descriptor_generation();
                 // This reader had it brought up to date, and nothing in the
-                // list changed since: nothing to do again.
+                // list or descriptor generation changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
                     && known.epoch == list.epoch()
+                    && known.dgen == dgen
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -5325,8 +5317,10 @@ impl State {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     let epoch = list.epoch();
-                    if known.epoch != epoch {
+                    let dgen = table_gen;
+                    if known.epoch != epoch || known.dgen != dgen {
                         known.epoch = epoch;
+                        known.dgen = dgen;
                         known.ready.clear();
                     }
                     if known.ready.len() < 16 {
@@ -5361,9 +5355,16 @@ impl State {
                     cross_frame_seen(table, n, key.2);
                 }
             }
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            self.fresh_tables.insert(
+                key,
+                FreshTable {
+                    first,
+                    epoch: 0,
+                    dgen: table_gen,
+                    ready: Vec::new(),
+                },
+            );
+            self.dynamic.push((heap.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5503,7 +5504,7 @@ impl State {
                             host.make_null(index);
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
+                        let slot = (heap.id(), index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
                     }
@@ -5555,7 +5556,7 @@ impl State {
                 }
             }
             if batching {
-                crate::descriptor::host::flush_copies(&mut batch);
+                crate::descriptor::host::flush_copies(host, &mut batch);
                 for resource in batch.keep.drain(..) {
                     list.keep(&resource);
                 }
@@ -6418,6 +6419,9 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
+    /// The descriptor generation ([`crate::descriptor::descriptor_generation`])
+    /// at which `ready` was recorded.
+    dgen: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
 }
 
@@ -6860,6 +6864,7 @@ mod tests {
             state.host_word(true, victory_shader::emit::USER_VIEW_COUNT, 0, 0, None),
             128
         );
+        drop(state);
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_a, 0x10);
         assert_eq!(release(heap_a), 0);
         assert_eq!(release(heap_b), 0);
@@ -6967,6 +6972,7 @@ mod tests {
         host_heap.release(bulk, cap - 4);
         assert_eq!(host_heap.dynamic_free(), cap);
 
+        drop(state);
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_ptr, 0x10);
         assert_eq!(release(heap_ptr), 0);
     }
@@ -7018,6 +7024,7 @@ mod tests {
         );
         assert!(unbound.host_heaps_set);
 
+        drop(state);
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_ptr, 0x10);
         assert_eq!(release(heap_ptr), 0);
     }
@@ -7097,6 +7104,7 @@ mod tests {
             "missing guest sampler heap must still reject sampler-accessing shader"
         );
 
+        drop(state);
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(view_heap, 0x10);
         assert_eq!(release(view_heap), 0);
     }
@@ -7216,9 +7224,104 @@ mod tests {
         );
         s.tables_done();
 
+        drop(s);
         let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(view_heap_ptr, 0x10);
         assert_eq!(release(view_heap_ptr), 0);
         assert_eq!(release(sampler_heap_ptr), 0);
+    }
+
+    #[test]
+    fn cut_list_replay_resets_recording_epoch_and_retains_resources() {
+        use windows::core::Interface;
+        let Some(host_dev) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let part0 = host_dev.new_list().expect("part0");
+        let part1 = host_dev.new_list().expect("part1");
+        let heap_ptr = crate::descriptor::test_shader_visible_heap(false, 64);
+        let heap = crate::descriptor::heap(heap_ptr);
+        let host_heap = heap.host().expect("host view heap");
+        let tex = crate::resource::test_uav_texture();
+        let copy = crate::resource::host_copy(tex).expect("host copy");
+
+        // Record an SRV of `tex` in guest slot 0.
+        crate::descriptor::create_srv(std::ptr::null(), tex, std::ptr::null(), heap.start);
+        let words = crate::descriptor::record_at(heap.start).expect("view record");
+
+        let slot0 = host_heap.dynamic(1).expect("dyn slot 0");
+        let slot1 = host_heap.dynamic(1).expect("dyn slot 1");
+
+        let mut state = super::State::default();
+        state.recording = 900_001;
+        let mut batch0 = crate::descriptor::host::CopyBatch::default();
+        assert!(
+            host_heap
+                .make_listed_batched(state.recording, words, slot0, &mut batch0)
+                .is_some()
+        );
+        assert_eq!(batch0.keep.len(), 1, "part0 must capture the view's resource");
+        for r in batch0.keep.drain(..) {
+            part0.keep(&r);
+        }
+
+        // Cut the command list onto `part1` via `State::replay`.
+        state.replay(&part1);
+        assert_eq!(
+            state.recording, 0,
+            "State::replay must reset recording epoch so part1 independently retains resources"
+        );
+        state.recording = 900_002;
+        let mut batch1 = crate::descriptor::host::CopyBatch::default();
+        assert!(
+            host_heap
+                .make_listed_batched(state.recording, words, slot1, &mut batch1)
+                .is_some()
+        );
+        assert_eq!(
+            batch1.keep.len(),
+            1,
+            "part1 must independently capture the view's resource after replay"
+        );
+        assert_eq!(
+            batch1.keep[0].as_raw(),
+            copy.texture.as_raw(),
+            "part1 must retain the exact native ID3D12Resource"
+        );
+        for r in batch1.keep.drain(..) {
+            part1.keep(&r);
+        }
+
+        // Reset part0 (simulating part0 completing first): part1 must STILL keep `tex` alive.
+        let refs_before_part0_reset = crate::host::references(&copy.texture);
+        part0.close();
+        host_dev.execute(&[&part0]);
+        part0.reset();
+        let refs_after_part0_reset = crate::host::references(&copy.texture);
+        assert!(
+            refs_after_part0_reset < refs_before_part0_reset,
+            "part0 reset drops part0's pin"
+        );
+        assert!(
+            refs_after_part0_reset >= 2,
+            "part1 must still pin the resource after part0 resets (refs={refs_after_part0_reset})"
+        );
+
+        // Execute and reset part1 cleanly.
+        part1.close();
+        host_dev.execute(&[&part1]);
+        part1.reset();
+
+        // Verify HostHeap::release clears pinned slot references.
+        host_heap.make_at(slot0, &crate::descriptor::view(heap.start).unwrap());
+        host_heap.release(slot0, 1);
+        host_heap.release(slot1, 1);
+
+        drop(copy);
+        let release_tex = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(tex, 0x10);
+        assert_eq!(release_tex(tex), 0);
+        let release_heap = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(heap_ptr, 0x10);
+        assert_eq!(release_heap(heap_ptr), 0);
     }
 
     #[test]
@@ -7231,6 +7334,115 @@ mod tests {
             oversized_and_fragmented_dynamic_tables_fail_closed();
             failed_bound_heap_rejects_fallback_substitution();
         });
+    }
+
+    #[test]
+    fn cut_replay_preserves_target_descriptor_after_cpu_slot_rewrite() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let first = host.new_list().unwrap();
+        let second = host.new_list().unwrap();
+        let mut state = super::State::default();
+        let mut record = [0u64; 14];
+        let handle = record.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        crate::descriptor::create_rtv(null, null, &[28, 4, 0, 0, 0, 0], handle);
+        state.set_targets(&first, &[handle], 0);
+        crate::descriptor::create_rtv(null, null, &[87, 4, 0, 0, 0, 0], handle);
+        state.replay(&second);
+        assert_eq!(state.target_formats[0], 28);
+        assert_eq!(state.saved_rtvs[0].1.unwrap().Format.0, 28);
+    }
+
+    /// P2-3: Per-list descriptor and table memoization must not span cut-list
+    /// replay (`State::replay`) or external descriptor/resource invalidation
+    /// (`HostHeap::unmake` / `descriptor::forget` / `Heap::drop`).
+    #[test]
+    fn memo_invalidated_across_cut_replay_and_descriptor_generation() {
+        use super::{EntryMemo, FreshTable, State};
+        use crate::object::This;
+        use victory_shader::ResourceType;
+        let Some(host) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let list0 = host.new_list().expect("host list 0");
+        let list1 = host.new_list().expect("host list 1");
+
+        let slot_bytes = Box::new([0x1122_3344_5566_7788u64; 4]);
+        let handle = std::ptr::from_ref(&*slot_bytes) as u64;
+        let view = crate::descriptor::View::Constant(0x1000, 256);
+
+        let mut state = State::default();
+        let stale = state.entry_begin_mode(&list0, handle, ResourceType::Cbv, 1);
+        crate::descriptor::bump_descriptor_generation();
+        state.entry_end(&list0, stale, Some(&view));
+        assert!(state.entry_memo.is_empty(), "invalidation during construction cannot tag stale work as current");
+        // Record an entry on list0 at epoch 0.
+        let memo0 = state.entry_begin_mode(&list0, handle, ResourceType::Cbv, 1);
+        assert!(matches!(memo0, EntryMemo::Do { .. }), "initial entry must miss memo");
+        state.entry_end(&list0, memo0, Some(&view));
+        assert_eq!(state.entry_memo.len(), 1);
+        state.view_memo.insert((0x2000, 1), (list0.epoch(), crate::descriptor::descriptor_generation(), Some(0x3000)));
+        state.fresh_tables.insert(
+            (handle, 1, 0xdead_beef),
+            FreshTable {
+                first: 16,
+                epoch: list0.epoch(),
+                dgen: crate::descriptor::descriptor_generation(),
+                ready: vec![((1, 0, false, 0), false)],
+            },
+        );
+
+        // Same list0, same epoch, same descriptor generation -> memo hits.
+        let hit0 = state.entry_begin_mode(&list0, handle, ResourceType::Cbv, 1);
+        assert!(matches!(hit0, EntryMemo::Skip), "same list/epoch/generation must hit memo");
+
+        // Cut-list replay onto a new HostList (also at epoch 0!) must clear all memos.
+        state.replay(&list1);
+        assert!(state.entry_memo.is_empty(), "State::replay must clear entry_memo");
+        assert!(state.view_memo.is_empty(), "State::replay must clear view_memo");
+        assert!(state.fresh_tables.is_empty(), "State::replay must clear fresh_tables");
+        assert!(state.last_bind.is_none(), "State::replay must clear last_bind");
+
+        let after_replay = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(
+            matches!(after_replay, EntryMemo::Do { .. }),
+            "memo must miss after State::replay even when new HostList has epoch 0"
+        );
+        state.entry_end(&list1, after_replay, Some(&view));
+
+        // Same list1, same epoch -> hits before invalidation.
+        let hit1 = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(matches!(hit1, EntryMemo::Skip), "memo must hit on list1 before invalidation");
+
+        // External resource/slot invalidation (`descriptor::forget`, `HostHeap::unmake`,
+        // `Heap::drop`) bumps descriptor generation; same list1, same epoch, identical
+        // guest bytes must now MISS the memo.
+        crate::descriptor::forget(0xfeed_face);
+        let after_forget = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(
+            matches!(after_forget, EntryMemo::Do { .. }),
+            "memo must miss after descriptor::forget even with unchanged epoch and guest bytes"
+        );
+        state.entry_end(&list1, after_forget, Some(&view));
+
+        // Heap drop also bumps descriptor generation.
+        let hit2 = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(matches!(hit2, EntryMemo::Skip));
+        let heap = crate::descriptor::test_shader_visible_heap(false, 16);
+        let release = crate::object::slot::<extern "system" fn(This) -> u32>(heap, 0x10);
+        assert_eq!(release(heap), 0);
+        let after_heap_drop = state.entry_begin_mode(&list1, handle, ResourceType::Cbv, 1);
+        assert!(
+            matches!(after_heap_drop, EntryMemo::Do { .. }),
+            "memo must miss after shader-visible Heap::drop"
+        );
+
+        list0.close();
+        list1.close();
     }
 }
 
