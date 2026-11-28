@@ -215,6 +215,11 @@ fn sample(
 ) -> Vec<f32> {
     heaps.views.make_at(heaps.view, view);
     heaps.samplers.make_at(0, sampler);
+    // SAFETY: a plain query.
+    assert!(
+        unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
+        "the device was removed when the sampler was made"
+    );
     let body: String = calls
         .iter()
         .enumerate()
