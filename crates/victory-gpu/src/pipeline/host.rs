@@ -1545,8 +1545,8 @@ mod tests {
             // Replay onto a second host list, exercising `State::replay`.
             let list = host.new_list().unwrap();
             state.replay(&list);
-            let rtv = host.rtv(Some(&color), None);
-            let dsv = host.dsv(&depth, None);
+            let rtv = host.rtv(Some(&color), None).expect("a whole-texture target view is never refused");
+            let dsv = host.dsv(&depth, None).expect("a whole-texture depth view is never refused");
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,

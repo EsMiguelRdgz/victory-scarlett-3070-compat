@@ -4995,6 +4995,14 @@ fn make_twinned(
                 {
                     from_base(desc, copy.base);
                 }
+                // (M3E-A E2) No view outside the host copy reaches the device:
+                // the slot gets the typed null of the title's view (`null_for`).
+                if let Some(d) = desc.as_mut()
+                    && let Err(why) = super::views::srv(d, &super::views::Shape::of(texture))
+                {
+                    super::views::refused(super::views::ViewKind::Shader, why, d.ViewDimension.0);
+                    return None;
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -5058,6 +5066,13 @@ fn make_twinned(
                 None => texture,
             };
             if !fits(&texture, desc.as_mut().map(|d| &mut d.Format), true) {
+                return None;
+            }
+            // (M3E-A E2) As shader views: of the resource the view names.
+            if let Some(d) = desc.as_mut()
+                && let Err(why) = super::views::uav(d, &super::views::Shape::of(&texture))
+            {
+                super::views::refused(super::views::ViewKind::Unordered, why, d.ViewDimension.0);
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -5140,17 +5155,10 @@ fn make_twinned(
 /// on (`crate::resource::held_only`). What it shows of larger ones, if any,
 /// is left out.
 fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
-        return;
-    }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    let lost = base.saturating_sub(t.MostDetailedMip);
-    t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
-    if t.MipLevels != u32::MAX {
-        t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
-    }
-    t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
+    // (M3E-A E1) 2D array views too, which shaders declare for single-slice
+    // textures: before, they kept the title's level numbers and showed a
+    // smaller level of the held copy (or one it does not have).
+    super::views::rebase_srv(desc, base);
 }
 
 /// Writes of a slot with another view of the placed texture it showed,
@@ -5501,12 +5509,30 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
+/// (M3E-A) Which null view a slot gets whose view the host cannot make
+/// ([`null_kind`]); made by [`null_for`].
+#[derive(Clone, Copy)]
+pub(crate) enum NullKind {
+    /// A null texture shader view of this description (dimension, format).
+    Texture(D3D12_SHADER_RESOURCE_VIEW_DESC),
+    /// A null raw buffer shader view.
+    BufferSrv,
+    /// A null unordered access view of this description.
+    Unordered(D3D12_UNORDERED_ACCESS_VIEW_DESC),
+    /// A null constant buffer view.
+    Constant,
+    /// The 2D RGBA8 null view of a slot whose kind is unknown.
+    Unknown,
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
-/// cannot make: unordered access (to a buffer or a 2D texture) or a shader
-/// view. Writes to it are dropped, reads give zeros.
-fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
+/// cannot make: unordered access (to a buffer or a texture of the title's
+/// dimension), a shader view of the title's dimension (or, without a
+/// description, of the dimension D3D12 gives the whole texture), a buffer
+/// view, or a constant buffer. Writes to it are dropped, reads give zeros.
+pub(crate) fn null_kind(view: &View) -> NullKind {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let texture = |words: &[u32; 10]| null_srv_desc(words).map_or(NullKind::Unknown, NullKind::Texture);
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
@@ -5518,24 +5544,21 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // a null 2D view where the shader expects a buffer is a mismatch
         // the hardware does not survive in general (GPU-based validation
         // reports it).
-        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
-            return null_buffer_view(at);
-        }
-        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => return NullKind::BufferSrv,
+        View::Placed(false, resource, _) if resource[0] == 1 => return NullKind::BufferSrv,
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
-        View::Placed(false, _, desc) => {
-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+        View::Shader(_, Some(desc)) => return texture(desc),
+        // (M3E-A E4) A view of the whole texture (no description): the
+        // dimension D3D12 gives that view of the texture, in its format.
+        View::Shader(r, None) => {
+            return crate::resource::whole_view_words(*r as crate::object::This).map_or(NullKind::Unknown, |w| texture(&w));
         }
-        View::Constant(..) => {
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
-            // SAFETY: a slot of our heap; a zero location makes a null view.
-            return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
-        }
-        _ => return null_view(at),
+        View::Placed(false, _, desc) => return texture(desc[..10].try_into().unwrap_or(&[0; 10])),
+        View::Constant(..) => return NullKind::Constant,
+        _ => return NullKind::Unknown,
     };
-    let desc = if buffer {
+    NullKind::Unordered(if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -5543,16 +5566,28 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
     } else {
         null_uav_desc(dimension)
-    };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device.CreateUnorderedAccessView(
-            None::<&ID3D12Resource>,
-            None::<&ID3D12Resource>,
-            Some(&desc),
-            at,
-        )
-    };
+    })
+}
+
+/// Makes the null view [`null_kind`] says for `view` at `at`.
+fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    match null_kind(view) {
+        // SAFETY (each arm): a slot of our heap; a null resource is allowed with a desc.
+        NullKind::Texture(desc) => unsafe {
+            host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+        },
+        NullKind::BufferSrv => null_buffer_view(at),
+        NullKind::Unordered(desc) => unsafe {
+            host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at)
+        },
+        NullKind::Constant => {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) }
+        }
+        NullKind::Unknown => null_view(at),
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -5618,14 +5653,17 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
-/// A texture view that reads zeros with the dimension (and mip and array
-/// counts) of the title's description `words`; 2D if it names none.
-fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+/// (M3E-A E4) The null shader view for a title description `words`: its
+/// texture dimension, one level, one slice (or cube), plane 0, the default
+/// mapping, and the title's format where it is a typed colour format (a
+/// shader that declares `Texture2D<uint4>` gets a null of an integer format,
+/// not RGBA8 UNORM); RGBA8 UNORM for typeless, depth and unknown formats.
+/// `None` for a description that names no texture dimension.
+pub(crate) fn null_srv_desc(words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
     const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
     if !TEXTURES.contains(&words[1]) {
-        return null_view(at);
+        return None;
     }
-    let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
     w[1] = words[1];
@@ -5636,13 +5674,10 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => w[5] = 1,
     }
     let mut desc = srv_desc(&w);
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let typed = crate::resource::pc_format(words[0]);
+    desc.Format = if crate::resource::numbers(typed).is_some() { DXGI_FORMAT(typed as i32) } else { DXGI_FORMAT_R8G8B8A8_UNORM };
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    Some(desc)
 }
 
 /// A view that reads zeros, for slots whose view the host cannot make.
@@ -7617,3 +7652,8 @@ mod format_view_tests {
         assert_eq!(t_end.free_ranges, 1);
     }
 }
+
+/// (M3E-A) Production-path regressions for view translation, validation and typed nulls.
+#[cfg(all(test, windows))]
+#[path = "m3ea_tests.rs"]
+mod m3ea_tests;

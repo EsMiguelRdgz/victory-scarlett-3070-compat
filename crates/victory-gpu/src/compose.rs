@@ -163,7 +163,7 @@ impl Composer {
                 host.device
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
-            let rtv = host.rtv(Some(back), None);
+            let rtv = host.rtv(Some(back), None).expect("a whole-texture target view is never refused");
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
@@ -265,8 +265,8 @@ mod tests {
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let cmds = &list.list;
         unsafe {
-            cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &[0.5, 0.0, 0.0, 1.0], None);
-            let overlay_rtv = host.rtv(Some(&overlay), None);
+            cmds.ClearRenderTargetView(host.rtv(Some(&base), None).expect("a whole-texture target view is never refused"), &[0.5, 0.0, 0.0, 1.0], None);
+            let overlay_rtv = host.rtv(Some(&overlay), None).expect("a whole-texture target view is never refused");
             let colors = [
                 [0.0, 0.0, 0.0, 0.0],
                 [0.0, 0.5, 0.0, 0.5],

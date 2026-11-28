@@ -1548,10 +1548,42 @@ fn mip_drop_base_with(desc: &ResourceDesc, drop: u32, min_size: u64) -> u32 {
 /// texture (the others show whole textures). After victory-amd 4436f8f1.
 pub(crate) fn first_mip(view: &[u32]) -> u32 {
     const TEXTURE_2D_VIEW: u32 = 4;
+    // (M3E-A E1) A 2D array view of a single-slice texture asks for its
+    // levels as a 2D view does (both name `MostDetailedMip` first).
+    const TEXTURE_2D_ARRAY_VIEW: u32 = 5;
     match *view {
-        [_, TEXTURE_2D_VIEW, _, _, first, ..] => first.min(15),
+        [_, TEXTURE_2D_VIEW | TEXTURE_2D_ARRAY_VIEW, _, _, first, ..] => first.min(15),
         _ => 0,
     }
+}
+
+/// (M3E-A E4) The title description words of the view D3D12 makes of the
+/// whole texture `this` when given none (format, then dimension): 1D or 1D
+/// array, 2D, 2D array, multisampled 2D or 2D array, or 3D. Never a cube
+/// (the default view of a 2D texture of six slices is a 2D array).
+#[cfg(windows)]
+pub(crate) fn whole_view_words(this: This) -> Option<[u32; 10]> {
+    const TEXTURE_1D: u32 = 2;
+    const TEXTURE_2D: u32 = 3;
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    let arrayed = d.depth_or_array_size > 1;
+    let dimension = match d.dimension {
+        TEXTURE_1D if arrayed => 3,
+        TEXTURE_1D => 2,
+        TEXTURE_2D if d.sample_count > 1 && arrayed => 7,
+        TEXTURE_2D if d.sample_count > 1 => 6,
+        TEXTURE_2D if arrayed => 5,
+        TEXTURE_2D => 4,
+        TEXTURE_3D => 8,
+        _ => return None,
+    };
+    let mut words = [0u32; 10];
+    words[0] = d.format;
+    words[1] = dimension;
+    Some(words)
 }
 
 /// The level from which on a texture of layout `layout` is read for a view
@@ -4506,6 +4538,38 @@ pub(crate) fn test_texture_2d(
     out
 }
 
+/// (M3E-A, tests) A committed title texture of any dimension (2 1D, 3 2D,
+/// 4 3D) and sample count; `None` where the host refuses it.
+#[cfg(test)]
+pub(crate) fn test_texture(
+    dimension: u32,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    flags: u32,
+    sample_count: u32,
+) -> Option<This> {
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    let desc = ResourceDesc {
+        dimension,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size,
+        mip_levels,
+        format,
+        sample_count,
+        sample_quality: 0,
+        layout: 0,
+        flags,
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
+    (hr == S_OK && !out.is_null()).then_some(out)
+}
+
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
     let heap = HeapProperties {
@@ -5924,7 +5988,7 @@ float4 lit() : SV_Target { return 1.0; }
         };
         let state = host_copy(depth).unwrap().state.load(Relaxed);
         let state = D3D12_RESOURCE_STATES(state as i32);
-        let colour = host.rtv(Some(&target), None);
+        let colour = host.rtv(Some(&target), None).expect("a whole-texture target view is never refused");
         let depth_view = host.dsv(
             &host_depth,
             Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
@@ -5932,7 +5996,8 @@ float4 lit() : SV_Target { return 1.0; }
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
                 ..Default::default()
             }),
-        );
+        )
+        .unwrap();
         let back = host.new_list().unwrap();
         // SAFETY: an open list and live resources and views.
         unsafe {

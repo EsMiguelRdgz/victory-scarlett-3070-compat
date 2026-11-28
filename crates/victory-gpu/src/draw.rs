@@ -1962,8 +1962,9 @@ impl State {
         let rtvs: Vec<_> = self.saved_rtvs.iter().map(|(copy, desc)| {
             let texture = copy.as_ref().map(|c| list.keep_texture(c.clone()));
             host.rtv(texture.as_ref(), desc.as_ref())
+                .unwrap_or_else(|| host.null_rtv(desc.as_ref().map(|d| d.Format).unwrap_or_default()))
         }).collect();
-        let dsv = self.saved_dsv.as_ref().map(|(copy, desc)| {
+        let dsv = self.saved_dsv.as_ref().and_then(|(copy, desc)| {
             host.dsv(&list.keep_texture(copy.clone()), desc.as_ref())
         });
         // SAFETY: an open list; the views were just made.

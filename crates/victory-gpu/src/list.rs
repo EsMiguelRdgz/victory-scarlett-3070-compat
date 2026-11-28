@@ -1538,7 +1538,10 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(&texture), record.desc().as_ref());
+        // (M3E-A E2) A target view outside the texture is not made: the clear is left out.
+        let Some(rtv) = host.rtv(Some(&texture), record.desc().as_ref()) else {
+            return;
+        };
         // M3D-R P1: every subresource that is not a render target yet moves
         // (one barrier per differing subresource of a texture in mixed states).
         ensure_state(list, record.resource, RENDER_TARGET);
@@ -1589,7 +1592,10 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(&texture, record.depth_desc().as_ref());
+        // (M3E-A E2) A depth view outside the texture is not made: the clear is left out.
+        let Some(dsv) = host.dsv(&texture, record.depth_desc().as_ref()) else {
+            return;
+        };
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
