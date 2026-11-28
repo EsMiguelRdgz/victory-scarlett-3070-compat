@@ -1370,7 +1370,11 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host
+                .allocator
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_allocated(index - host.count);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -1981,6 +1985,20 @@ impl DynamicRangeAllocator {
     #[inline]
     pub(crate) fn free_ranges(&self) -> u32 {
         self.by_start.len() as u32
+    }
+
+    /// Whether relative dynamic slot `rel` is currently allocated (`None` if out of range).
+    #[allow(dead_code)]
+    pub(crate) fn is_allocated(&self, rel: u32) -> Option<bool> {
+        if rel >= self.capacity {
+            return None;
+        }
+        let in_free = self
+            .by_start
+            .range(..=rel)
+            .next_back()
+            .is_some_and(|(&s, &l)| rel < s.saturating_add(l));
+        Some(!in_free)
     }
 }
 
