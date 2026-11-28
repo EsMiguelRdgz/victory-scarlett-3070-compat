@@ -55,7 +55,7 @@ Each row gives the value got / the D3D11.3 reference. **✗** marks a deviation 
   - `0x55`, `0x15` and `0x01` blend at the midpoints (1.5 and 2.5), so they are linear-mip filters;
   - the 8:1 footprint gives 1 for both anisotropic filters and 4 for both non-anisotropic ones;
   - min/mag gives 22.5 for linear and 20 for point.
-  
+
   The four filters are told apart as designed. The quarter-LOD values of `0x55` lie within their adjacent-level bounds, so the reference observations are recorded, not failed.
 - **Reference conformance: 32 of 36.** The deviations are confined to `0x55` at quarter LODs, with both explicit LOD (`SampleLevel`) and derivative LOD (`SampleGrad`). Each returned the **nearer level** (1 at 0.25, 3 at 1.75), with a delta of ±0.25.
 
