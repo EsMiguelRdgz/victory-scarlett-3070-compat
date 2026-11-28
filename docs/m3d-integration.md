@@ -121,7 +121,7 @@ The suites ran on the integration merge built from `5439e1f` and the head branch
 | Default (`tools/test-synthetic.ps1`) | 1,196 | 1,138 | 1,106 | 1,106 | 0 | 58 | 32 | 0 / true |
 | All features (`-Diagnostics`) | 1,256 | 1,197 | 1,165 | 1,165 | 0 | 59 | 32 | 0 / true |
 
-These are exactly the counts M3D-V reported (1,106 / 1,165); the integration added no test. Asset policy: `asset policy: 401 files ok`. `git diff --check 5439e1f..HEAD`: clean. The local reports are `target/m1b-reports/64004d9f-6d1d-4d08-819d-475966b307de` (default) and `target/m1b-reports/388f628a-bc82-4773-b382-b9f772914553` (all features); they were not committed.
+These are exactly the counts M3D-V reported (1,106 / 1,165); the integration added no test. Asset policy on the integrated tree: `asset policy: 399 files ok`. `git diff --check 5439e1f..HEAD`: clean. The local reports are `target/m1b-reports/64004d9f-6d1d-4d08-819d-475966b307de` (default) and `target/m1b-reports/388f628a-bc82-4773-b382-b9f772914553` (all features); they were not committed.
 
 ## Verdict
 
