@@ -1270,6 +1270,18 @@ pub(crate) enum SubresourceStates {
 
 #[cfg(windows)]
 impl SubresourceStates {
+    /// The one state of every subresource, or `None` while they differ.
+    #[inline]
+    pub(crate) fn uniform(&self) -> Option<u32> {
+        match self {
+            Self::Uniform(s) => Some(*s),
+            Self::PerSubresource(v) => {
+                let first = *v.first()?;
+                v.iter().all(|&s| s == first).then_some(first)
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn get(&self, sub: u32) -> u32 {
         match self {
@@ -5422,6 +5434,219 @@ mod tests {
             let (to, from) = (rows(&readback, plane), whole(&host_depth, 1));
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             l.ResourceBarrier(&[moved(&host_depth, source, state)]);
+        }
+        back.close();
+        host.execute(&[&back]);
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the copies finished (execute waits); the buffer is 4096 bytes.
+        let read = unsafe {
+            readback
+                .Map(
+                    0,
+                    Some(&D3D12_RANGE {
+                        Begin: 0,
+                        End: 4096,
+                    }),
+                    Some(&mut mapped),
+                )
+                .unwrap();
+            std::slice::from_raw_parts(mapped.cast::<u8>(), 4096)
+        };
+        let pitch = plane.Footprint.RowPitch as usize;
+        for row in 0..4 {
+            let (at, from) = (row * pitch, row * 256);
+            assert_eq!(read[at..at + 4], pattern[from..from + 4], "row {row}");
+        }
+    }
+
+
+    /// M3D-R P2: a depth-stencil texture whose planes are in different states
+    /// takes its twin's copy from each plane's own state and goes back to it;
+    /// the stencil plane's texels arrive.
+    #[cfg(windows)]
+    #[test]
+    fn a_twin_copy_moves_each_plane_from_its_own_state() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        const DEPTH_WRITE: u32 = 0x10;
+        let desc = ResourceDesc {
+            flags: 6,
+            ..texture(4, 4, 45, 1)
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                DEPTH_WRITE,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth
+            ),
+            S_OK
+        );
+        let host_depth = host_resource(depth).unwrap();
+        let Some(twin) = twin_resource(depth) else {
+            return; // twins are turned off
+        };
+        // SAFETY: live resources.
+        let (d, t) = unsafe { (host_depth.GetDesc(), twin.GetDesc()) };
+        // R24G8 typeless with depth, R8 typeless with unordered access.
+        assert_eq!((d.Format.0, d.Flags.0), (44, 2));
+        assert_eq!((t.Format.0, t.Flags.0), (60, 4));
+
+        // Four rows of four texels, 256 bytes apart as copies place them.
+        let mut pattern = vec![0u8; 1024];
+        for row in 0..4 {
+            for b in 0..4 {
+                pattern[row * 256 + b] = (1 + row * 4 + b) as u8;
+            }
+        }
+        let (upload, data) = host.upload_buffer(1024).unwrap();
+        // SAFETY: the buffer's mapping, 1024 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, 1024) };
+        let readback_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let readback_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            // Room for the rows as the host places them (512 bytes apart
+            // for the stencil plane on NVIDIA, not 256).
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a readback buffer.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &readback_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &readback_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .unwrap();
+        }
+        let readback = readback.unwrap();
+        // How the host lays the stencil plane (subresource 1) out in a buffer.
+        let mut plane = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        // SAFETY: a plain query writing one footprint.
+        unsafe {
+            host.device
+                .GetCopyableFootprints(&d, 1, 1, 0, Some(&mut plane), None, None, None);
+        }
+        let pattern_rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT(60),
+                Width: 4,
+                Height: 4,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        };
+
+        // A subresource of a texture; rows of a buffer.
+        let whole = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: index,
+            },
+        };
+        let rows = |buffer: &ID3D12Resource, placed: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| {
+            D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: placed,
+                },
+            }
+        };
+        let (written, source, dest) = (
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let moved = crate::host::transition;
+
+        // The pattern into the twin, where a shader would write it.
+        let fill = host.new_list().unwrap();
+        // SAFETY: an open list and live resources.
+        unsafe {
+            let l = &fill.list;
+            l.ResourceBarrier(&[moved(&twin, written, dest)]);
+            l.CopyTextureRegion(&whole(&twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
+            l.ResourceBarrier(&[moved(&twin, dest, written)]);
+        }
+        fill.close();
+        host.execute(&[&fill]);
+
+        // M3D-R P2: the two planes in different states before the copy: the
+        // depth plane stays a depth target, the stencil plane is read as depth.
+        const DEPTH_READ: u32 = 0x20;
+        let diverge = host.new_list().unwrap();
+        crate::list::ensure_subresource_state(&diverge, depth, 1, DEPTH_READ);
+        diverge.close();
+        host.execute(&[&diverge]);
+        let before = host_copy(depth).unwrap().subresource_states.lock().unwrap().clone();
+        assert_eq!(before, SubresourceStates::PerSubresource(vec![DEPTH_WRITE, DEPTH_READ]));
+        crate::host::PRELUDE_BARRIERS.lock().unwrap().clear();
+
+        // A list in which a shader writes the twin: closing it copies the
+        // twin into the stencil plane.
+        // An earlier list wrote the twin and left the texture behind it; this
+        // list only reads the depth side, so its prelude copies the twin in
+        // (the twin-sync path of `HostList::prelude`).
+        crate::resource::twin(depth).unwrap().behind.store(1, Relaxed);
+        let list = host.new_list().unwrap();
+        assert!(list.twin_use(depth, false, false));
+        list.close();
+        host.execute(&[&list]);
+
+        // The prelude moved each plane from its own state into the copy and
+        // back to it (the list itself does not transition the texture), never
+        // from the whole-texture mirror (which says DEPTH_WRITE for both).
+        let raw = windows::core::Interface::as_raw(&host_depth) as usize;
+        let noted = crate::host::PRELUDE_BARRIERS.lock().unwrap().clone();
+        let (to_copy, after): (Vec<_>, Vec<_>) = noted.into_iter().unzip();
+        let to_copy: Vec<_> = to_copy.into_iter().flatten().filter(|b| b.0 == raw).collect();
+        let after: Vec<_> = after.into_iter().flatten().filter(|b| b.0 == raw).collect();
+        const COPY_DEST: u32 = 0x400;
+        assert_eq!(to_copy, vec![(raw, 0, DEPTH_WRITE, COPY_DEST), (raw, 1, DEPTH_READ, COPY_DEST)]);
+        assert_eq!(after, vec![(raw, 0, COPY_DEST, DEPTH_WRITE), (raw, 1, COPY_DEST, DEPTH_READ)]);
+        assert_eq!(*host_copy(depth).unwrap().subresource_states.lock().unwrap(), before);
+
+        // The stencil plane read back from the state the prelude left it in.
+        let state = D3D12_RESOURCE_STATES(before.get(1) as i32);
+        let back = host.new_list().unwrap();
+        // SAFETY: an open list and live resources; a whole subresource.
+        unsafe {
+            let l = &back.list;
+            l.ResourceBarrier(&[crate::host::transition_subresource_barrier(&host_depth, 1, state, source)]);
+            let (to, from) = (rows(&readback, plane), whole(&host_depth, 1));
+            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            l.ResourceBarrier(&[crate::host::transition_subresource_barrier(&host_depth, 1, source, state)]);
         }
         back.close();
         host.execute(&[&back]);

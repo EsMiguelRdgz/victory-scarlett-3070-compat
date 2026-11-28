@@ -387,7 +387,13 @@ pub(crate) fn dump_targets(frame: u64) {
             continue;
         }
         // Every submission has run; the dump's list moves it there and back.
-        let state = copy.state.load(Relaxed);
+        // (M3D-R P2: one whole-texture move is right only while every
+        // subresource shares the state; a target left in mixed states is
+        // not dumped rather than moved from the wrong state.)
+        let Some(state) = copy.subresource_states.lock().unwrap_or_else(|e| e.into_inner()).uniform() else {
+            continue;
+        };
+        let _ = Relaxed;
         dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
     }
 }

@@ -1951,6 +1951,43 @@ type States = std::collections::HashMap<
     (ListTextureState, std::sync::Arc<crate::resource::HostTexture>),
 >;
 
+/// (M3D-R, tests) The transitions of the last preludes recorded: those before
+/// the twin copies and those after, as `(resource, subresource, before, after)`.
+#[cfg(test)]
+pub(crate) type NotedBarrier = (usize, u32, u32, u32);
+#[cfg(test)]
+pub(crate) static PRELUDE_BARRIERS: Mutex<Vec<(Vec<NotedBarrier>, Vec<NotedBarrier>)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_prelude_barriers(to_copy: &[D3D12_RESOURCE_BARRIER], after: &[D3D12_RESOURCE_BARRIER]) {
+    let noted = |all: &[D3D12_RESOURCE_BARRIER]| -> Vec<NotedBarrier> {
+        all.iter()
+            .filter(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            .map(|b| {
+                // SAFETY: a transition barrier's union member.
+                let t = unsafe { &b.Anonymous.Transition };
+                let resource: usize = unsafe { std::mem::transmute_copy(&t.pResource) };
+                (resource, t.Subresource, t.StateBefore.0 as u32, t.StateAfter.0 as u32)
+            })
+            .collect()
+    };
+    PRELUDE_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).push((noted(to_copy), noted(after)));
+}
+
+/// (M3D-R P2) The subresources a whole-texture move of `states` names, each
+/// with its state: one `ALL_SUBRESOURCES` entry while the texture is uniform,
+/// one entry per subresource once they differ.
+pub(crate) fn twin_copy_moves(states: &crate::resource::SubresourceStates, count: u32) -> Vec<(u32, u32)> {
+    match states {
+        crate::resource::SubresourceStates::Uniform(s) => vec![(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, *s)],
+        crate::resource::SubresourceStates::PerSubresource(_) => (0..count).map(|sub| (sub, states.get(sub))).collect(),
+    }
+}
+
+/// (M3D-R) Transitions left out because they named a subresource the host
+/// texture does not have.
+pub(crate) static INVALID_SUBRESOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Latest copy-queue fence submitted by `relay_card_back` (P4-1), so direct-queue
 /// submissions under `Host::submitted` issue GPU-side `queue.Wait` before writing
 /// `shadow.buffer` without blocking the CPU.
@@ -3254,6 +3291,81 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// fetch sent with the count at N ran behind sends 1..N and ahead of every
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
+
+/// (M3D-R P3) The order of the direct queue against relay fetches on the copy
+/// queue. A fetch is published (`RELAY_COPY_PENDING`) and a direct-queue
+/// writer checks for one under the same lock, [`QUEUE_ORDER`], so no writer can
+/// look, find nothing, and then reach the queue after a fetch it should have
+/// waited for. The relay thread never takes the submission lock (`settle`
+/// waits for it under that lock).
+pub(crate) fn queue_order() -> std::sync::MutexGuard<'static, u64> {
+    QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// (M3D-R P3) Puts a wait for the published relay fetch, if it has not
+/// completed, on `queue` (the direct queue) ahead of whatever the caller sends
+/// next. Called holding [`queue_order`] up to the caller's
+/// `ExecuteCommandLists`. True if a wait was put on the queue. Native fence
+/// values of the relay fetch's own fence are used, never submission numbers.
+pub(crate) fn order_behind_relay_fetch(queue: &ID3D12CommandQueue, _order: &std::sync::MutexGuard<'static, u64>) -> bool {
+    let pending = RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some((fence, value)) = pending else {
+        return false;
+    };
+    // SAFETY: a live fence of ours.
+    let completed = unsafe { fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        fail(format_args!("relay copy-queue fence removed before direct queue.Wait({value})"));
+    }
+    if completed >= value {
+        return false;
+    }
+    // SAFETY: a live fence and queue of ours.
+    if let Err(e) = unsafe { queue.Wait(&fence, value) } {
+        fail(format_args!("direct queue.Wait for relay copy fence {value} failed ({e})"));
+    }
+    true
+}
+
+/// (M3D-R P3) Sends a relay fetch to `copy_queue` behind the direct-queue
+/// flights it reads (`direct_fence` at `landed`, already completed when
+/// landing calls this) and publishes `(fence, sent)` for later direct-queue
+/// writers. Called holding [`queue_order`]. The fetch is published only once
+/// its `Signal` is on the queue: a failure before that publishes nothing, so
+/// no direct-queue wait can be left on a value that is never signalled.
+pub(crate) fn relay_fetch_on_copy_queue(
+    _order: &std::sync::MutexGuard<'static, u64>,
+    copy_queue: &ID3D12CommandQueue,
+    lists: &[Option<ID3D12CommandList>],
+    fence: &ID3D12Fence,
+    sent: u64,
+    direct_fence: &ID3D12Fence,
+    landed: u64,
+) -> windows::core::Result<()> {
+    // SAFETY: live queue, lists and fences of ours.
+    unsafe {
+        if landed > 0 && direct_fence.GetCompletedValue() < landed {
+            copy_queue.Wait(direct_fence, landed)?;
+        }
+        copy_queue.ExecuteCommandLists(lists);
+        copy_queue.Signal(fence, sent)?;
+    }
+    *RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((fence.clone(), sent));
+    Ok(())
+}
+
+/// (M3D-R P3) The relay fetch `sent` on `fence` has been confirmed complete.
+pub(crate) fn relay_fetch_done(sent: u64) {
+    let mut pending = RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.as_ref().is_some_and(|(_, v)| *v <= sent) {
+        *pending = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn relay_fetch_pending() -> Option<u64> {
+    RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, v)| *v)
+}
 
 /// Since the last frame-rate line, of the thread that lands flights
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
@@ -5313,6 +5425,12 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    // M3D-R P3: these copies write the card copies a relay fetch
+                    // on the copy queue may still be reading. `order` is held
+                    // from here to the queue.
+                    if let Some(order) = order.as_ref() {
+                        order_behind_relay_fetch(&self.queue, order);
+                    }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -5671,31 +5789,21 @@ impl Host {
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
-                    // P4-1: ensure DIRECT -> COPY ordering for the landed flights, and
-                    // publish `(fence, sent)` so subsequent DIRECT submissions issue
-                    // GPU-side `self.queue.Wait(&fence, sent)` before overwriting `shadow.buffer`.
+                    // P4-1 / M3D-R P3: behind the landed flights on the copy
+                    // queue, and published for later direct-queue writers under
+                    // the queue order, after its Signal is on the queue.
                     let landed_fence = plans.iter().map(|p| p.1).max().unwrap_or(0);
-                    if landed_fence > 0 && self.fence.GetCompletedValue() < landed_fence {
-                        queue.Wait(&self.fence, landed_fence)?;
-                    }
                     {
-                        let mut pending = RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
-                        *pending = Some((fence.clone(), sent));
+                        let order = queue_order();
+                        relay_fetch_on_copy_queue(&order, queue, &lists, &fence, sent, &self.fence, landed_fence)?;
                     }
-                    queue.ExecuteCommandLists(&lists);
-                    queue.Signal(&fence, sent)?;
                     meanwhile();
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
                     if !Self::confirmed_wait(&fence, sent, event, "relay readback wait failed") {
                         fail(format_args!("relay readback fence {sent} unconfirmed"));
                     }
-                    {
-                        let mut pending = RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
-                        if pending.as_ref().is_some_and(|(_, v)| *v <= sent) {
-                            *pending = None;
-                        }
-                    }
+                    relay_fetch_done(sent);
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6713,26 +6821,17 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         let descriptor_gates = collect_descriptor_gates(runs);
-        // P4-1 & P4-3: order direct-queue submission behind any pending copy-queue
-        // relay readback or async page-mapping fence under `self.submitted` (GPU-side
-        // Wait only; preserves asynchronous execution with zero CPU stall).
-        {
-            let relay_pending = RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some((ref f, val)) = relay_pending {
-                // SAFETY: live fence and queue of ours.
-                let completed = unsafe { f.GetCompletedValue() };
-                if completed == u64::MAX {
-                    fail(format_args!("relay copy-queue fence removed before direct queue.Wait({val})"));
-                }
-                if completed < val {
-                    // SAFETY: live fence and queue of ours.
-                    if let Err(e) = unsafe { self.queue.Wait(f, val) } {
-                        fail(format_args!("direct queue.Wait for relay copy fence {val} failed ({e})"));
-                    }
-                }
-            }
-            crate::pool::pages_ready(&self.queue);
+        // P4-1 & P4-3 / M3D-R P3: the lists go to the queue behind any relay
+        // fetch still reading the card copies they may write, and behind the
+        // page mappings asked for so far (GPU-side waits only). The check and
+        // the lists' `ExecuteCommandLists` happen under the queue order, which
+        // the relay publishes its fetch under; it is let go as soon as the
+        // first lists are on the queue, never across a CPU wait for the card.
+        let mut relay_order = relay().then(queue_order);
+        if let Some(order) = relay_order.as_ref() {
+            order_behind_relay_fetch(&self.queue, order);
         }
+        crate::pool::pages_ready(&self.queue);
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -6754,6 +6853,7 @@ impl Host {
                 }
                 self.signal_descriptor_submission(*submitted)
             });
+            drop(relay_order.take());
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6812,6 +6912,8 @@ impl Host {
                 self.queue.ExecuteCommandLists(group);
                 self.signal_descriptor_submission(*submitted)
             });
+            // (The first group is behind the check; later ones behind it.)
+            drop(relay_order.take());
             self.card_sent();
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6941,6 +7043,8 @@ impl Host {
         submitting(0, 0);
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_ends(lock);
+        // (Never held into the lock below.)
+        drop(relay_order);
         // With the relay: nothing is in the air now, so no fetch still to
         // be merged is older than the sends to card copies so far, and
         // their notes can go.
@@ -7474,7 +7578,18 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
         let count = copy.subresources;
-        let all = subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || subresource >= count;
+        let all = subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        // M3D-R P1: an index past the texture's subresources is not the whole
+        // texture. The guest's barrier (or our caller) is invalid; D3D12 would
+        // reject it, so nothing is tracked or emitted for it.
+        if !all && subresource >= count {
+            INVALID_SUBRESOURCE.fetch_add(1, Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(subresource, count, "a transition named a subresource the texture does not have: left out")
+            });
+            return None;
+        }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
@@ -7572,20 +7687,11 @@ impl HostList {
         Some((texture, wanted, out))
     }
 
-    /// Whole-resource convenience wrapper over [`Self::transition_subresource`].
-    pub(crate) fn transition(
-        &self,
-        resource: crate::object::This,
-        wanted: u32,
-    ) -> Option<(&'static ID3D12Resource, u32)> {
-        let (texture, _, transitions) =
-            self.transition_subresource(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, wanted)?;
-        if transitions.len() == 1 && transitions[0].0 == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
-            Some((texture, transitions[0].1))
-        } else {
-            None
-        }
-    }
+    // M3D-R P1: the whole-resource `transition` wrapper returned a barrier only
+    // when exactly one ALL_SUBRESOURCES transition resulted, and dropped every
+    // per-subresource transition of a texture in mixed states. Callers now use
+    // `crate::list::ensure_subresource_state`/`ensure_state`, which record every
+    // transition and return them.
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
@@ -7901,20 +8007,29 @@ impl HostList {
             };
             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
                 copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
+                // M3D-R P2: from the state each subresource is really in, not
+                // the legacy whole-texture mirror (subresource 0's state when
+                // they differ), and back to each one's own state after the copy
+                // when this list does not use the texture.
+                let real = texture.subresource_states.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let restore = !states.contains_key(&key);
+                for (sub, real) in twin_copy_moves(&real, texture.subresources) {
+                    if real != state {
+                        to_copy.push(transition_subresource_barrier(
                             &texture.texture,
-                            host_state(state),
+                            sub,
                             host_state(real),
+                            host_state(state),
                         ));
+                        if restore {
+                            barriers.push(transition_subresource_barrier(
+                                &texture.texture,
+                                sub,
+                                host_state(state),
+                                host_state(real),
+                            ));
+                        }
                     }
                 }
             }
@@ -8000,6 +8115,8 @@ impl HostList {
                 fail(format_args!("prelude allocator fence {point} unconfirmed"));
             }
         }
+        #[cfg(test)]
+        note_prelude_barriers(&to_copy, &barriers);
         // SAFETY: the previous submission is complete and the textures are live.
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
