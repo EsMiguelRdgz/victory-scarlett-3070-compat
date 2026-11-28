@@ -135,6 +135,14 @@ pub const NAN_SLOTS: u32 = 1 << 14;
 pub const NAN_ORIGIN_DWORDS: u32 = 1 << 14;
 /// Programs `VICTORY_NAN_ORIGIN` can name.
 pub const NAN_ORIGINS: u32 = 4;
+/// `RootType::Other` code of a user-data dword the host sets at a draw of a
+/// pixel program translated for the console's sample mask
+/// ([`super::with_pixel_mask`]): bit `i` set when pixel `i` of each 2x2 quad
+/// is drawn (`i` = x & 1 | (y & 1) << 1 in render-target pixels). The
+/// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
+/// one sample keeps a pixel when its sample 0 bit is set.
+/// (M4: upstream numbers it 0x108, which is [`USER_BVH_EMPTY`] here.)
+pub const USER_PIXEL_MASK: u32 = 0x10A;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -1053,5 +1061,35 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+/// (M4) The host-computed user-data codes are distinct: the sample mask's
+/// came from upstream as 0x108, which is `USER_BVH_EMPTY` in this tree.
+#[cfg(test)]
+mod m4_user_code_tests {
+    use super::*;
+    #[test]
+    fn m4_user_data_codes_are_distinct() {
+        let codes = [
+            USER_MEMORY_BASE,
+            USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS,
+            USER_ROOT_ADDRESS,
+            USER_DISPATCH_THREADS_X,
+            USER_NAN_SLOT,
+            USER_BVH_EMPTY,
+            USER_VIEW_COUNT,
+            USER_PIXEL_MASK,
+        ];
+        for (i, a) in codes.iter().enumerate() {
+            for b in &codes[i + 1..] {
+                assert_ne!(a, b, "user-data code {a:#x} used twice");
+            }
+        }
+        // The two-dword codes keep their second dword free.
+        for two in [USER_VIEW_ADDRESS, USER_ROOT_ADDRESS] {
+            assert!(!codes.contains(&(two + 1)), "{two:#x} + 1 is taken");
+        }
     }
 }

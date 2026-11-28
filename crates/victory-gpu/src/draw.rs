@@ -541,6 +541,8 @@ enum GivenRoot {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
+    sample_mask: Option<u64>,
     /// View heap, sampler heap.
     heap_owners: Vec<crate::object::GuestRef>,
     heaps: [usize; 2],
@@ -1794,6 +1796,25 @@ impl State {
         };
     }
 
+    /// `OMSetSampleMaskX(mask)`: the mask later draws are made under
+    /// ([`State::pixel_mask`]).
+    /// (M4) `VICTORY_SAMPLE_MASK=0`: the mask is ignored, as before.
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").is_none_or(|v| v != "0"));
+        self.sample_mask = (on && mask != u64::MAX).then_some(mask);
+    }
+
+    /// The pixels of each 2x2 quad the sample mask keeps, as the masked
+    /// pixel shaders read them (`victory_shader::emit::USER_PIXEL_MASK`):
+    /// bit `i` is sample 0 of pixel `i` (16 mask bits a pixel). `None` when
+    /// it keeps all four.
+    fn pixel_mask(&self) -> Option<u32> {
+        let mask = self.sample_mask?;
+        let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+        (pixels != 0xf).then_some(pixels)
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
     }
@@ -2163,6 +2184,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask().unwrap_or(0xf);
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -2357,7 +2381,12 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
+        // Under a sample mask: the pipeline whose pixel shader discards the
+        // pixels it leaves out, once made (the plain one meanwhile).
+        let masked = self
+            .pixel_mask()
+            .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This, &self.target_formats));
+        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)) else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -7562,5 +7591,32 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// (M4) `OMSetSampleMaskX`'s 64-bit mask to the quad pixels masked pixel
+/// shaders keep. The mask has 16 sample bits for each pixel of a 2x2 quad,
+/// pixel `x | y << 1` at bits `16 * i ..` (AMD's PA_SC_AA_MASK_X0Y0_X1Y0
+/// and _X0Y1_X1Y1 registers, as public register documentation and Mesa's
+/// radeonsi give them). A host target has one sample, so a pixel is kept by
+/// its sample 0 bit.
+#[cfg(test)]
+mod m4_sample_mask_tests {
+    #[test]
+    fn m4_the_sample_mask_keeps_pixels_by_their_sample_zero_bit() {
+        let mut s = super::State::default();
+        assert_eq!(s.pixel_mask(), None, "no mask: every pixel");
+        s.set_sample_mask(u64::MAX);
+        assert_eq!(s.pixel_mask(), None, "every sample: every pixel");
+        // X0Y0 all samples, X1Y0 none, X0Y1 sample 0 only, X1Y1 sample 1 only.
+        s.set_sample_mask(0x0002_0001_0000_ffff);
+        assert_eq!(s.pixel_mask(), Some(0b0101));
+        // Complementary checkerboards (the LOD cross-fade's pair).
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        assert_eq!(s.pixel_mask(), Some(0b0110));
+        s.set_sample_mask(0xffff_0000_0000_ffff);
+        assert_eq!(s.pixel_mask(), Some(0b1001));
+        s.set_sample_mask(0);
+        assert_eq!(s.pixel_mask(), Some(0), "nothing drawn");
     }
 }
