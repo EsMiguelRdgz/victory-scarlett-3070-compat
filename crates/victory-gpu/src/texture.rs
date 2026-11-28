@@ -306,18 +306,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
-        let state = crate::host::legal_state(texture, COPY_SOURCE);
-        let barrier = crate::host::transition(
-            texture,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(state as i32),
-        );
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
-        before
-    });
-    if !new_source && before.is_none() {
+    // M3D-R P1: a source in mixed states records one transition per
+    // subresource that differs. Before, those were dropped and the read
+    // counted as "no change since the last copy", so the copy itself was
+    // skipped and the placed view kept stale texels.
+    let before = crate::list::ensure_state(list, source, COPY_SOURCE);
+    if !new_source && before.is_empty() {
         return true;
     }
     card_writes(list, placed, &to, None);
@@ -367,10 +361,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
-    if let Some(before) = before
-        && before & TARGET_OR_UNORDERED != 0
-    {
-        crate::list::ensure_state(list, source, before);
+    for (subresource, before) in before {
+        if before & TARGET_OR_UNORDERED != 0 {
+            crate::list::ensure_subresource_state(list, source, subresource, before);
+        }
     }
     true
 }
@@ -1022,7 +1016,16 @@ fn record_upload(
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[aliasing]) };
     }
-    crate::list::ensure_state(list, resource, COPY_DEST);
+    if skip.is_empty() && staging.first == staging.level0 {
+        crate::list::ensure_state(list, resource, COPY_DEST);
+    } else {
+        for i in 0..staging.footprints.len() {
+            if !skip.get(i).copied().unwrap_or(false) {
+                let sub = staging.first - staging.level0 + i as u32;
+                crate::list::ensure_subresource_state(list, resource, sub, COPY_DEST);
+            }
+        }
+    }
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
         if skip.get(i).copied().unwrap_or(false) {
@@ -1202,10 +1205,10 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         && let Some(host) = host()
     {
         const COPY_DEST: u32 = 0x400;
-        crate::list::ensure_state(list, resource, COPY_DEST);
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {
+            crate::list::ensure_subresource_state(list, resource, level, COPY_DEST);
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut bytes = 0u64;
             // SAFETY: outputs for one subresource.

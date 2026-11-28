@@ -1242,11 +1242,105 @@ struct Resource {
 /// one. Lists that use the texture hold it until they are reset: the title
 /// may release a resource whose commands it recorded but not yet submitted
 /// (console memory outlives the object; a host texture must outlive the
+/// Number of D3D12 format planes for a DXGI format (`2` for depth-stencil and
+/// planar YUV formats, `1` otherwise).
+#[cfg(windows)]
+pub(crate) fn plane_count(format: i32) -> u32 {
+    match format {
+        // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS, X32_TYPELESS_G8X24_UINT
+        19 | 20 | 21 | 22
+        // R24G8_TYPELESS, D24_UNORM_S8_UINT, R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT
+        | 44 | 45 | 46 | 47
+        // NV12, P010, P016
+        | 103 | 104 | 105 => 2,
+        _ => 1,
+    }
+}
+
+/// Per-subresource D3D12 resource state tracker for a `HostTexture`.
+/// Uses a zero-allocation `Uniform(state)` fast path whenever all subresources
+/// share the same state, promoting to `PerSubresource` on divergent transitions
+/// and automatically collapsing back to `Uniform` once subresources converge.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubresourceStates {
+    Uniform(u32),
+    PerSubresource(Vec<u32>),
+}
+
+#[cfg(windows)]
+impl SubresourceStates {
+    /// The one state of every subresource, or `None` while they differ.
+    #[inline]
+    pub(crate) fn uniform(&self) -> Option<u32> {
+        match self {
+            Self::Uniform(s) => Some(*s),
+            Self::PerSubresource(v) => {
+                let first = *v.first()?;
+                v.iter().all(|&s| s == first).then_some(first)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, sub: u32) -> u32 {
+        match self {
+            Self::Uniform(s) => *s,
+            Self::PerSubresource(v) => v.get(sub as usize).copied().unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_one(&mut self, sub: u32, count: u32, state: u32) {
+        match self {
+            Self::Uniform(s) => {
+                if *s == state {
+                    return;
+                }
+                let mut v = vec![*s; count.max(1) as usize];
+                if let Some(slot) = v.get_mut(sub as usize) {
+                    *slot = state;
+                }
+                *self = Self::PerSubresource(v);
+            }
+            Self::PerSubresource(v) => {
+                if let Some(slot) = v.get_mut(sub as usize) {
+                    *slot = state;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_collapse(&mut self) -> Option<u32> {
+        match self {
+            Self::Uniform(s) => Some(*s),
+            Self::PerSubresource(v) => {
+                let first = *v.first()?;
+                if v.iter().all(|&s| s == first) {
+                    *self = Self::Uniform(first);
+                    Some(first)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// lists that name it).
 #[cfg(windows)]
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
+    /// Exact per-subresource D3D12 state (P6-C1); `state` above mirrors the
+    /// uniform state (or subresource 0 when divergent) for lock-free readers.
+    pub(crate) subresource_states: std::sync::Mutex<SubresourceStates>,
+    /// Cached subresource geometry for O(1) subresource indexing.
+    pub(crate) mip_levels: u32,
+    pub(crate) array_size: u32,
+    pub(crate) planes: u32,
+    pub(crate) subresources: u32,
     /// The bytes the host gives it.
     bytes: u64,
     /// Whether its contents come from title memory ([`fills`]): counted in
@@ -3315,14 +3409,29 @@ impl HostTexture {
 
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let mip_levels = u32::from(desc.MipLevels).max(1);
+        let array_size = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(desc.DepthOrArraySize).max(1)
+        };
+        let planes = plane_count(desc.Format.0);
+        let subresources = mip_levels.saturating_mul(array_size).saturating_mul(planes).max(1);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            subresource_states: std::sync::Mutex::new(SubresourceStates::Uniform(state)),
+            mip_levels,
+            array_size,
+            planes,
+            subresources,
             bytes,
             filled: false,
             tiled: None,
@@ -3344,12 +3453,27 @@ impl HostTexture {
         state: u32,
         tiled: crate::tiles::Tiled,
     ) -> HostTexture {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let mip_levels = u32::from(desc.MipLevels).max(1);
+        let array_size = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(desc.DepthOrArraySize).max(1)
+        };
+        let planes = plane_count(desc.Format.0);
+        let subresources = mip_levels.saturating_mul(array_size).saturating_mul(planes).max(1);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            subresource_states: std::sync::Mutex::new(SubresourceStates::Uniform(state)),
+            mip_levels,
+            array_size,
+            planes,
+            subresources,
             bytes: 0,
             filled: false,
             tiled: Some(tiled),
@@ -4339,6 +4463,50 @@ pub(crate) fn test_uav_texture() -> This {
 }
 
 #[cfg(test)]
+pub(crate) fn test_texture_2d(
+    width: u64,
+    height: u32,
+    array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    flags: u32,
+) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let desc = ResourceDesc {
+        dimension: 3, // TEXTURE2D
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: array_size,
+        mip_levels,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags,
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, S_OK);
+    out
+}
+
+#[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
     let heap = HeapProperties {
         kind: 1,
@@ -5266,6 +5434,219 @@ mod tests {
             let (to, from) = (rows(&readback, plane), whole(&host_depth, 1));
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             l.ResourceBarrier(&[moved(&host_depth, source, state)]);
+        }
+        back.close();
+        host.execute(&[&back]);
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the copies finished (execute waits); the buffer is 4096 bytes.
+        let read = unsafe {
+            readback
+                .Map(
+                    0,
+                    Some(&D3D12_RANGE {
+                        Begin: 0,
+                        End: 4096,
+                    }),
+                    Some(&mut mapped),
+                )
+                .unwrap();
+            std::slice::from_raw_parts(mapped.cast::<u8>(), 4096)
+        };
+        let pitch = plane.Footprint.RowPitch as usize;
+        for row in 0..4 {
+            let (at, from) = (row * pitch, row * 256);
+            assert_eq!(read[at..at + 4], pattern[from..from + 4], "row {row}");
+        }
+    }
+
+
+    /// M3D-R P2: a depth-stencil texture whose planes are in different states
+    /// takes its twin's copy from each plane's own state and goes back to it;
+    /// the stencil plane's texels arrive.
+    #[cfg(windows)]
+    #[test]
+    fn a_twin_copy_moves_each_plane_from_its_own_state() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        const DEPTH_WRITE: u32 = 0x10;
+        let desc = ResourceDesc {
+            flags: 6,
+            ..texture(4, 4, 45, 1)
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                DEPTH_WRITE,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth
+            ),
+            S_OK
+        );
+        let host_depth = host_resource(depth).unwrap();
+        let Some(twin) = twin_resource(depth) else {
+            return; // twins are turned off
+        };
+        // SAFETY: live resources.
+        let (d, t) = unsafe { (host_depth.GetDesc(), twin.GetDesc()) };
+        // R24G8 typeless with depth, R8 typeless with unordered access.
+        assert_eq!((d.Format.0, d.Flags.0), (44, 2));
+        assert_eq!((t.Format.0, t.Flags.0), (60, 4));
+
+        // Four rows of four texels, 256 bytes apart as copies place them.
+        let mut pattern = vec![0u8; 1024];
+        for row in 0..4 {
+            for b in 0..4 {
+                pattern[row * 256 + b] = (1 + row * 4 + b) as u8;
+            }
+        }
+        let (upload, data) = host.upload_buffer(1024).unwrap();
+        // SAFETY: the buffer's mapping, 1024 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, 1024) };
+        let readback_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let readback_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            // Room for the rows as the host places them (512 bytes apart
+            // for the stencil plane on NVIDIA, not 256).
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a readback buffer.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &readback_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &readback_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .unwrap();
+        }
+        let readback = readback.unwrap();
+        // How the host lays the stencil plane (subresource 1) out in a buffer.
+        let mut plane = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        // SAFETY: a plain query writing one footprint.
+        unsafe {
+            host.device
+                .GetCopyableFootprints(&d, 1, 1, 0, Some(&mut plane), None, None, None);
+        }
+        let pattern_rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT(60),
+                Width: 4,
+                Height: 4,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        };
+
+        // A subresource of a texture; rows of a buffer.
+        let whole = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: index,
+            },
+        };
+        let rows = |buffer: &ID3D12Resource, placed: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| {
+            D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: placed,
+                },
+            }
+        };
+        let (written, source, dest) = (
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let moved = crate::host::transition;
+
+        // The pattern into the twin, where a shader would write it.
+        let fill = host.new_list().unwrap();
+        // SAFETY: an open list and live resources.
+        unsafe {
+            let l = &fill.list;
+            l.ResourceBarrier(&[moved(&twin, written, dest)]);
+            l.CopyTextureRegion(&whole(&twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
+            l.ResourceBarrier(&[moved(&twin, dest, written)]);
+        }
+        fill.close();
+        host.execute(&[&fill]);
+
+        // M3D-R P2: the two planes in different states before the copy: the
+        // depth plane stays a depth target, the stencil plane is read as depth.
+        const DEPTH_READ: u32 = 0x20;
+        let diverge = host.new_list().unwrap();
+        crate::list::ensure_subresource_state(&diverge, depth, 1, DEPTH_READ);
+        diverge.close();
+        host.execute(&[&diverge]);
+        let before = host_copy(depth).unwrap().subresource_states.lock().unwrap().clone();
+        assert_eq!(before, SubresourceStates::PerSubresource(vec![DEPTH_WRITE, DEPTH_READ]));
+        crate::host::PRELUDE_BARRIERS.lock().unwrap().clear();
+
+        // A list in which a shader writes the twin: closing it copies the
+        // twin into the stencil plane.
+        // An earlier list wrote the twin and left the texture behind it; this
+        // list only reads the depth side, so its prelude copies the twin in
+        // (the twin-sync path of `HostList::prelude`).
+        crate::resource::twin(depth).unwrap().behind.store(1, Relaxed);
+        let list = host.new_list().unwrap();
+        assert!(list.twin_use(depth, false, false));
+        list.close();
+        host.execute(&[&list]);
+
+        // The prelude moved each plane from its own state into the copy and
+        // back to it (the list itself does not transition the texture), never
+        // from the whole-texture mirror (which says DEPTH_WRITE for both).
+        let raw = windows::core::Interface::as_raw(&host_depth) as usize;
+        let noted = crate::host::PRELUDE_BARRIERS.lock().unwrap().clone();
+        let (to_copy, after): (Vec<_>, Vec<_>) = noted.into_iter().unzip();
+        let to_copy: Vec<_> = to_copy.into_iter().flatten().filter(|b| b.0 == raw).collect();
+        let after: Vec<_> = after.into_iter().flatten().filter(|b| b.0 == raw).collect();
+        const COPY_DEST: u32 = 0x400;
+        assert_eq!(to_copy, vec![(raw, 0, DEPTH_WRITE, COPY_DEST), (raw, 1, DEPTH_READ, COPY_DEST)]);
+        assert_eq!(after, vec![(raw, 0, COPY_DEST, DEPTH_WRITE), (raw, 1, COPY_DEST, DEPTH_READ)]);
+        assert_eq!(*host_copy(depth).unwrap().subresource_states.lock().unwrap(), before);
+
+        // The stencil plane read back from the state the prelude left it in.
+        let state = D3D12_RESOURCE_STATES(before.get(1) as i32);
+        let back = host.new_list().unwrap();
+        // SAFETY: an open list and live resources; a whole subresource.
+        unsafe {
+            let l = &back.list;
+            l.ResourceBarrier(&[crate::host::transition_subresource_barrier(&host_depth, 1, state, source)]);
+            let (to, from) = (rows(&readback, plane), whole(&host_depth, 1));
+            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            l.ResourceBarrier(&[crate::host::transition_subresource_barrier(&host_depth, 1, source, state)]);
         }
         back.close();
         host.execute(&[&back]);

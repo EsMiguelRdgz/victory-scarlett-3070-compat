@@ -1937,10 +1937,61 @@ pub(crate) static PLANE_LATE: [std::sync::atomic::AtomicU64; 2] = [const { std::
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
+/// Per-list tracked state for a host texture (P6-C1): stays zero-allocation
+/// `Whole` until a specific subresource transition is recorded.
+#[derive(Clone, Debug)]
+enum ListTextureState {
+    Whole { first: u32, current: u32 },
+    /// Indexed by D3D12 subresource `[0..count)`; `None` = untouched by this list.
+    PerSubresource(Vec<Option<(u32, u32)>>),
+}
+
 type States = std::collections::HashMap<
     usize,
-    (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    (ListTextureState, std::sync::Arc<crate::resource::HostTexture>),
 >;
+
+/// (M3D-R, tests) The transitions of the last preludes recorded: those before
+/// the twin copies and those after, as `(resource, subresource, before, after)`.
+#[cfg(test)]
+pub(crate) type NotedBarrier = (usize, u32, u32, u32);
+#[cfg(test)]
+pub(crate) static PRELUDE_BARRIERS: Mutex<Vec<(Vec<NotedBarrier>, Vec<NotedBarrier>)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_prelude_barriers(to_copy: &[D3D12_RESOURCE_BARRIER], after: &[D3D12_RESOURCE_BARRIER]) {
+    let noted = |all: &[D3D12_RESOURCE_BARRIER]| -> Vec<NotedBarrier> {
+        all.iter()
+            .filter(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            .map(|b| {
+                // SAFETY: a transition barrier's union member.
+                let t = unsafe { &b.Anonymous.Transition };
+                let resource: usize = unsafe { std::mem::transmute_copy(&t.pResource) };
+                (resource, t.Subresource, t.StateBefore.0 as u32, t.StateAfter.0 as u32)
+            })
+            .collect()
+    };
+    PRELUDE_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).push((noted(to_copy), noted(after)));
+}
+
+/// (M3D-R P2) The subresources a whole-texture move of `states` names, each
+/// with its state: one `ALL_SUBRESOURCES` entry while the texture is uniform,
+/// one entry per subresource once they differ.
+pub(crate) fn twin_copy_moves(states: &crate::resource::SubresourceStates, count: u32) -> Vec<(u32, u32)> {
+    match states {
+        crate::resource::SubresourceStates::Uniform(s) => vec![(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, *s)],
+        crate::resource::SubresourceStates::PerSubresource(_) => (0..count).map(|sub| (sub, states.get(sub))).collect(),
+    }
+}
+
+/// (M3D-R) Transitions left out because they named a subresource the host
+/// texture does not have.
+pub(crate) static INVALID_SUBRESOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Latest copy-queue fence submitted by `relay_card_back` (P4-1), so direct-queue
+/// submissions under `Host::submitted` issue GPU-side `queue.Wait` before writing
+/// `shadow.buffer` without blocking the CPU.
+static RELAY_COPY_PENDING: Mutex<Option<(ID3D12Fence, u64)>> = Mutex::new(None);
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -3241,6 +3292,81 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 
+/// (M3D-R P3) The order of the direct queue against relay fetches on the copy
+/// queue. A fetch is published (`RELAY_COPY_PENDING`) and a direct-queue
+/// writer checks for one under the same lock, [`QUEUE_ORDER`], so no writer can
+/// look, find nothing, and then reach the queue after a fetch it should have
+/// waited for. The relay thread never takes the submission lock (`settle`
+/// waits for it under that lock).
+pub(crate) fn queue_order() -> std::sync::MutexGuard<'static, u64> {
+    QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// (M3D-R P3) Puts a wait for the published relay fetch, if it has not
+/// completed, on `queue` (the direct queue) ahead of whatever the caller sends
+/// next. Called holding [`queue_order`] up to the caller's
+/// `ExecuteCommandLists`. True if a wait was put on the queue. Native fence
+/// values of the relay fetch's own fence are used, never submission numbers.
+pub(crate) fn order_behind_relay_fetch(queue: &ID3D12CommandQueue, _order: &std::sync::MutexGuard<'static, u64>) -> bool {
+    let pending = RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some((fence, value)) = pending else {
+        return false;
+    };
+    // SAFETY: a live fence of ours.
+    let completed = unsafe { fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        fail(format_args!("relay copy-queue fence removed before direct queue.Wait({value})"));
+    }
+    if completed >= value {
+        return false;
+    }
+    // SAFETY: a live fence and queue of ours.
+    if let Err(e) = unsafe { queue.Wait(&fence, value) } {
+        fail(format_args!("direct queue.Wait for relay copy fence {value} failed ({e})"));
+    }
+    true
+}
+
+/// (M3D-R P3 / M3D-V Finding 1) Sends a relay fetch to `copy_queue` behind
+/// EVERY previously dispatched direct-queue command list (landed flights,
+/// later in-flight submissions, and `card_before` uploads) by signaling
+/// `direct_sync = sent` on `direct_queue` and issuing `copy_queue.Wait(direct_sync, sent)`
+/// under [`queue_order`], before publishing `(fence, sent)` for subsequent
+/// direct-queue writers. Strictly acyclic DAG, zero CPU wait; failure before
+/// `copy_queue.Signal` publishes nothing.
+pub(crate) fn relay_fetch_on_copy_queue(
+    _order: &std::sync::MutexGuard<'static, u64>,
+    direct_queue: &ID3D12CommandQueue,
+    copy_queue: &ID3D12CommandQueue,
+    lists: &[Option<ID3D12CommandList>],
+    fence: &ID3D12Fence,
+    direct_sync: &ID3D12Fence,
+    sent: u64,
+) -> windows::core::Result<()> {
+    // SAFETY: live queues, lists and fences of ours.
+    unsafe {
+        direct_queue.Signal(direct_sync, sent)?;
+        copy_queue.Wait(direct_sync, sent)?;
+        copy_queue.ExecuteCommandLists(lists);
+        copy_queue.Signal(fence, sent)?;
+    }
+    *RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((fence.clone(), sent));
+    Ok(())
+}
+
+/// (M3D-R P3) The relay fetch `sent` on `fence` has been confirmed complete.
+pub(crate) fn relay_fetch_done(sent: u64) {
+    let mut pending = RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.as_ref().is_some_and(|(_, v)| *v <= sent) {
+        *pending = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn relay_fetch_pending() -> Option<u64> {
+    RELAY_COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, v)| *v)
+}
+
 /// Since the last frame-rate line, of the thread that lands flights
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
 /// card with nothing to land, microseconds it waited for fetches of card
@@ -4214,6 +4340,10 @@ struct RelayFetch {
     /// With [`relay_copy`]: the card's copy queue, which `list` is for.
     queue: Option<ID3D12CommandQueue>,
     fence: ID3D12Fence,
+    /// Dedicated fence signaled on the direct queue under `QUEUE_ORDER` so
+    /// `copy_queue` waits for every previously dispatched direct-queue write
+    /// before reading `shadow.buffer` (M3D-V Finding 1).
+    direct_sync: ID3D12Fence,
     event: HANDLE,
     /// The last value signalled on `fence`.
     sent: u64,
@@ -4878,7 +5008,7 @@ impl Host {
         Self::confirmed_wait(&self.fence, target, event, label)
     }
 
-    fn confirmed_wait(fence: &ID3D12Fence, target: u64, event: HANDLE, label: &str) -> bool {
+    pub(crate) fn confirmed_wait(fence: &ID3D12Fence, target: u64, event: HANDLE, label: &str) -> bool {
         // SAFETY: `fence` is a live queue fence; `event` is a caller-supplied
         // event handle whose failure is handled via the returned `Result`.
         unsafe {
@@ -5299,6 +5429,12 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    // M3D-R P3: these copies write the card copies a relay fetch
+                    // on the copy queue may still be reading. `order` is held
+                    // from here to the queue.
+                    if let Some(order) = order.as_ref() {
+                        order_behind_relay_fetch(&self.queue, order);
+                    }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -5487,11 +5623,13 @@ impl Host {
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            let direct_sync: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
                 list,
                 queue,
                 fence,
+                direct_sync,
                 event,
                 sent: 0,
                 buffer: None,
@@ -5634,7 +5772,8 @@ impl Host {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
         };
         f.sent += 1;
-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        let ((allocator, list), fence, direct_sync, event, sent) =
+            (f.list.clone(), f.fence.clone(), f.direct_sync.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
@@ -5657,14 +5796,29 @@ impl Host {
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
-                    queue.ExecuteCommandLists(&lists);
-                    queue.Signal(&fence, sent)?;
+                    // P4-1 / M3D-R P3 / M3D-V Finding 1: order copy-queue fetch
+                    // behind EVERY previously dispatched direct-queue write via
+                    // `direct_sync`, and publish `(fence, sent)` for later
+                    // direct-queue writers under `QUEUE_ORDER`.
+                    {
+                        let order = queue_order();
+                        relay_fetch_on_copy_queue(
+                            &order,
+                            &self.queue,
+                            queue,
+                            &lists,
+                            &fence,
+                            &direct_sync,
+                            sent,
+                        )?;
+                    }
                     meanwhile();
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
                     if !Self::confirmed_wait(&fence, sent, event, "relay readback wait failed") {
                         fail(format_args!("relay readback fence {sent} unconfirmed"));
                     }
+                    relay_fetch_done(sent);
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6682,6 +6836,17 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         let descriptor_gates = collect_descriptor_gates(runs);
+        // P4-1 & P4-3 / M3D-R P3: the lists go to the queue behind any relay
+        // fetch still reading the card copies they may write, and behind the
+        // page mappings asked for so far (GPU-side waits only). The check and
+        // the lists' `ExecuteCommandLists` happen under the queue order, which
+        // the relay publishes its fetch under; it is let go as soon as the
+        // first lists are on the queue, never across a CPU wait for the card.
+        let mut relay_order = relay().then(queue_order);
+        if let Some(order) = relay_order.as_ref() {
+            order_behind_relay_fetch(&self.queue, order);
+        }
+        crate::pool::pages_ready(&self.queue);
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -6703,6 +6868,7 @@ impl Host {
                 }
                 self.signal_descriptor_submission(*submitted)
             });
+            drop(relay_order.take());
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6749,6 +6915,16 @@ impl Host {
         let groups = [&lists[..]];
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
+            if i > 0 {
+                // M3D-V Finding 2: re-acquire `QUEUE_ORDER` for every subsequent
+                // group so a relay fetch published between groups is observed
+                // and ordered ahead of this group's `ExecuteCommandLists`.
+                relay_order = relay().then(queue_order);
+                if let Some(order) = relay_order.as_ref() {
+                    order_behind_relay_fetch(&self.queue, order);
+                }
+                crate::pool::pages_ready(&self.queue);
+            }
             *submitted += 1;
             for (index, extra) in &preludes_used {
                 if groups.len() == 1 || *index == i {
@@ -6761,6 +6937,8 @@ impl Host {
                 self.queue.ExecuteCommandLists(group);
                 self.signal_descriptor_submission(*submitted)
             });
+            // (The first group is behind the check; later ones behind it.)
+            drop(relay_order.take());
             self.card_sent();
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6890,6 +7068,8 @@ impl Host {
         submitting(0, 0);
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_ends(lock);
+        // (Never held into the lock below.)
+        drop(relay_order);
         // With the relay: nothing is in the air now, so no fetch still to
         // be merged is older than the sends to card copies so far, and
         // their notes can go.
@@ -7405,36 +7585,138 @@ impl HostList {
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Moves a title texture's host copy to `wanted` (a host state) in this
-    /// list: the host texture and the state it leaves, if that is a change.
-    /// The list's first use of a texture records nothing: its prelude brings
-    /// the texture there at submission.
-    pub(crate) fn transition(
+    /// Moves a title texture's host copy (whole resource or a specific
+    /// subresource) to `wanted` (a host state) in this list.
+    /// Returns `(texture, legal_wanted, transitions)` where each entry in
+    /// `transitions` is `(subresource, before_state)` to emit inline; empty
+    /// `transitions` means the list's prelude brings the subresource(s) there
+    /// at submission (or they are already in `wanted`).
+    pub(crate) fn transition_subresource(
         &self,
         resource: crate::object::This,
+        subresource: u32,
         wanted: u32,
-    ) -> Option<(&'static ID3D12Resource, u32)> {
+    ) -> Option<(&'static ID3D12Resource, u32, Vec<(u32, u32)>)> {
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        let count = copy.subresources;
+        let all = subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        // M3D-R P1: an index past the texture's subresources is not the whole
+        // texture. The guest's barrier (or our caller) is invalid; D3D12 would
+        // reject it, so nothing is tracked or emitted for it.
+        if !all && subresource >= count {
+            INVALID_SUBRESOURCE.fetch_add(1, Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(subresource, count, "a transition named a subresource the texture does not have: left out")
+            });
+            return None;
+        }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                if all {
+                    v.insert((ListTextureState::Whole { first: wanted, current: wanted }, copy));
+                } else {
+                    let mut slots = vec![None; count as usize];
+                    slots[subresource as usize] = Some((wanted, wanted));
+                    v.insert((ListTextureState::PerSubresource(slots), copy));
+                }
                 self.changed_something();
-                None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                if before != wanted {
-                    self.changed_something();
+                let state = &mut o.get_mut().0;
+                if all {
+                    match state {
+                        ListTextureState::Whole { current, .. } => {
+                            let before = std::mem::replace(current, wanted);
+                            if before != wanted {
+                                out.push((D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before));
+                                self.changed_something();
+                            }
+                        }
+                        ListTextureState::PerSubresource(slots) => {
+                            let uniform = slots
+                                .first()
+                                .and_then(|s| s.map(|(_, cur)| cur))
+                                .filter(|&first_cur| slots.iter().all(|s| matches!(s, Some((_, c)) if *c == first_cur)));
+                            if let Some(before) = uniform {
+                                for slot in slots.iter_mut() {
+                                    if let Some((_, cur)) = slot {
+                                        *cur = wanted;
+                                    }
+                                }
+                                if before != wanted {
+                                    out.push((D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before));
+                                    self.changed_something();
+                                }
+                            } else {
+                                let mut changed = false;
+                                for (idx, slot) in slots.iter_mut().enumerate() {
+                                    match slot {
+                                        None => {
+                                            *slot = Some((wanted, wanted));
+                                            changed = true;
+                                        }
+                                        Some((_, cur)) => {
+                                            let before = std::mem::replace(cur, wanted);
+                                            if before != wanted {
+                                                out.push((idx as u32, before));
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if changed {
+                                    self.changed_something();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match state {
+                        ListTextureState::Whole { first, current } => {
+                            let cur = *current;
+                            if cur != wanted {
+                                let f = *first;
+                                let mut slots = vec![Some((f, cur)); count as usize];
+                                slots[subresource as usize] = Some((f, wanted));
+                                *state = ListTextureState::PerSubresource(slots);
+                                out.push((subresource, cur));
+                                self.changed_something();
+                            }
+                        }
+                        ListTextureState::PerSubresource(slots) => {
+                            match &mut slots[subresource as usize] {
+                                None => {
+                                    slots[subresource as usize] = Some((wanted, wanted));
+                                    self.changed_something();
+                                }
+                                Some((_, cur)) => {
+                                    let before = std::mem::replace(cur, wanted);
+                                    if before != wanted {
+                                        out.push((subresource, before));
+                                        self.changed_something();
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                (before != wanted).then_some((texture, before))
             }
         }
+        Some((texture, wanted, out))
     }
+
+    // M3D-R P1: the whole-resource `transition` wrapper returned a barrier only
+    // when exactly one ALL_SUBRESOURCES transition resulted, and dropped every
+    // per-subresource transition of a texture in mixed states. Callers now use
+    // `crate::list::ensure_subresource_state`/`ensure_state`, which record every
+    // transition and return them.
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
@@ -7444,25 +7726,48 @@ impl HostList {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
+        let mut to_emit: Vec<(u32, u32)> = Vec::new();
+        match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy.clone()));
-                None
+                v.insert((ListTextureState::Whole { first: wanted, current: wanted }, copy.clone()));
             }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                (before != wanted).then_some(before)
-            }
-        };
+            std::collections::hash_map::Entry::Occupied(mut o) => match &mut o.get_mut().0 {
+                ListTextureState::Whole { current, .. } => {
+                    let before = std::mem::replace(current, wanted);
+                    if before != wanted {
+                        to_emit.push((D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before));
+                    }
+                }
+                ListTextureState::PerSubresource(slots) => {
+                    for (idx, slot) in slots.iter_mut().enumerate() {
+                        match slot {
+                            None => *slot = Some((wanted, wanted)),
+                            Some((_, cur)) => {
+                                let before = std::mem::replace(cur, wanted);
+                                if before != wanted {
+                                    to_emit.push((idx as u32, before));
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
         drop(states);
-        if let Some(before) = before {
-            let barrier = transition(
-                &copy.texture,
-                D3D12_RESOURCE_STATES(before as i32),
-                D3D12_RESOURCE_STATES(wanted as i32),
-            );
+        if !to_emit.is_empty() {
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> = to_emit
+                .into_iter()
+                .map(|(sub, before)| {
+                    transition_subresource_barrier(
+                        &copy.texture,
+                        sub,
+                        D3D12_RESOURCE_STATES(before as i32),
+                        D3D12_RESOURCE_STATES(wanted as i32),
+                    )
+                })
+                .collect();
             // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { self.list.ResourceBarrier(&barriers) };
         }
     }
 
@@ -7727,30 +8032,97 @@ impl HostList {
             };
             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
                 copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
+                // M3D-R P2: from the state each subresource is really in, not
+                // the legacy whole-texture mirror (subresource 0's state when
+                // they differ), and back to each one's own state after the copy
+                // when this list does not use the texture.
+                let real = texture.subresource_states.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let restore = !states.contains_key(&key);
+                for (sub, real) in twin_copy_moves(&real, texture.subresources) {
+                    if real != state {
+                        to_copy.push(transition_subresource_barrier(
                             &texture.texture,
-                            host_state(state),
+                            sub,
                             host_state(real),
+                            host_state(state),
                         ));
+                        if restore {
+                            barriers.push(transition_subresource_barrier(
+                                &texture.texture,
+                                sub,
+                                host_state(state),
+                                host_state(real),
+                            ));
+                        }
                     }
                 }
             }
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
+        for (key, (list_state, copy)) in states.iter() {
+            // P4-2: synchronize any in-flight `texture::ahead` copy-queue upload
+            // onto the direct queue via GPU-side Wait before transitioning out of COMMON.
+            if let Some(h) = host()
+                && let Err(e) = crate::texture::ahead::sync_on_queue(copy, h.queue())
+            {
+                fail(format_args!(
+                    "ahead copy-queue sync failed in prelude for texture serial {} ({e})",
+                    copy.serial
+                ));
+            }
+            let mut sub_states = copy.subresource_states.lock().unwrap_or_else(|e| e.into_inner());
+            let copy_override = copying.get(key).copied();
+            match (&mut *sub_states, list_state) {
+                (crate::resource::SubresourceStates::Uniform(real_ref), ListTextureState::Whole { first, current }) => {
+                    let real = copy_override.unwrap_or(*real_ref);
+                    *real_ref = *current;
+                    copy.state.store(*current, Ordering::Relaxed);
+                    if real != *first {
+                        barriers.push(transition(&copy.texture, host_state(real), host_state(*first)));
+                    }
+                }
+                _ => {
+                    let count = copy.subresources;
+                    for sub in 0..count {
+                        let list_entry = match list_state {
+                            ListTextureState::Whole { first, current } => Some((*first, *current)),
+                            ListTextureState::PerSubresource(slots) => slots.get(sub as usize).copied().flatten(),
+                        };
+                        let real_sub = copy_override.unwrap_or_else(|| sub_states.get(sub));
+                        match list_entry {
+                            Some((first_sub, last_sub)) => {
+                                if real_sub != first_sub {
+                                    barriers.push(transition_subresource_barrier(
+                                        &copy.texture,
+                                        sub,
+                                        host_state(real_sub),
+                                        host_state(first_sub),
+                                    ));
+                                }
+                                sub_states.set_one(sub, count, last_sub);
+                            }
+                            None => {
+                                // Untouched by this list: if a twin copy moved it to a copy
+                                // state, restore it back to its tracked per-subresource state.
+                                if let Some(over) = copy_override {
+                                    let orig = sub_states.get(sub);
+                                    if over != orig {
+                                        barriers.push(transition_subresource_barrier(
+                                            &copy.texture,
+                                            sub,
+                                            host_state(over),
+                                            host_state(orig),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mirror = sub_states.try_collapse().unwrap_or_else(|| sub_states.get(0));
+                    copy.state.store(mirror, Ordering::Relaxed);
+                }
+            }
+        }
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
@@ -7768,6 +8140,8 @@ impl HostList {
                 fail(format_args!("prelude allocator fence {point} unconfirmed"));
             }
         }
+        #[cfg(test)]
+        note_prelude_barriers(&to_copy, &barriers);
         // SAFETY: the previous submission is complete and the textures are live.
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
@@ -11598,8 +11972,9 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     text
 }
 
-pub(crate) fn transition(
+pub(crate) fn transition_subresource_barrier(
     resource: &ID3D12Resource,
+    subresource: u32,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) -> D3D12_RESOURCE_BARRIER {
@@ -11610,12 +11985,20 @@ pub(crate) fn transition(
             Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
                 // SAFETY: a borrowed pointer; the barrier never releases it.
                 pResource: unsafe { std::mem::transmute_copy(resource) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                Subresource: subresource,
                 StateBefore: before,
                 StateAfter: after,
             }),
         },
     }
+}
+
+pub(crate) fn transition(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    transition_subresource_barrier(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after)
 }
 
 /// A window of the given client size, owned by its own message thread.

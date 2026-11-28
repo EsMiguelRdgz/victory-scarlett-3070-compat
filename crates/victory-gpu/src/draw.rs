@@ -552,8 +552,11 @@ pub(crate) struct State {
     target_owners: Vec<crate::object::GuestRef>,
     targets: Vec<usize>,
     depth: usize,
-    /// The host state the bound depth view needs ([`depth_state`]).
+    /// The host state the bound depth view needs for plane 0 ([`depth_plane_states`]).
     depth_state: u32,
+    /// Optional independent host state for plane 1 (stencil) on 2-plane
+    /// depth-stencil textures when depth and stencil read-only flags differ (P6-C3).
+    depth_stencil_state: Option<u32>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1930,7 +1933,9 @@ impl State {
             let texture = &copy.texture;
             self.depth = record.resource as usize;
             self.target_owners.extend(record.take_owner());
-            self.depth_state = depth_state(&texture, record.depth_desc().as_ref());
+            let (depth_plane, stencil_plane) = depth_plane_states(&texture, record.depth_desc().as_ref());
+            self.depth_state = depth_plane;
+            self.depth_stencil_state = stencil_plane;
             formats[8] = bound_format(&texture, record.depth_desc().map(|d| d.Format));
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
@@ -2429,7 +2434,7 @@ impl State {
             // if this draw's shaders read the same texture (the write state
             // put it out of the state those views need, and a move to it
             // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
+            let depth_plane = if self.depth_state == DEPTH_READ {
                 let (tested, read) = TESTED_DEPTH.get();
                 if read && tested == self.depth {
                     DEPTH_READ | SHADER_RESOURCE
@@ -2439,7 +2444,24 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_state(list, self.depth as This, state);
+            if let Some(stencil_plane) = self.depth_stencil_state
+                && stencil_plane != depth_plane
+                && let Some(copy) = crate::resource::host_copy(self.depth as This)
+                && copy.planes >= 2
+            {
+                let plane_stride = copy.mip_levels.saturating_mul(copy.array_size);
+                for sub in 0..plane_stride {
+                    crate::list::ensure_subresource_state(list, self.depth as This, sub, depth_plane);
+                    crate::list::ensure_subresource_state(
+                        list,
+                        self.depth as This,
+                        plane_stride + sub,
+                        stencil_plane,
+                    );
+                }
+            } else {
+                crate::list::ensure_state(list, self.depth as This, depth_plane);
+            }
         }
         #[cfg(feature = "diagnostics")]
         drop(step);
@@ -6385,11 +6407,19 @@ fn bound_format(texture: &ID3D12Resource, described: Option<DXGI_FORMAT>) -> u32
 /// the write state.
 /// shortcut: whole textures have one state, so a view that writes one of
 /// two planes counts as writing.
-fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
-    // D16_UNORM and D32_FLOAT: depth formats without a stencil plane.
-    const ONE_PLANE: [i32; 2] = [55, 40];
+/// Returns `(depth_plane_state, optional_stencil_plane_state)` for a DSV (P6-C3).
+/// On 1-plane formats (`D16_UNORM`, `D32_FLOAT`, `R32_TYPELESS`, `R16_TYPELESS`),
+/// returns `(state, None)`. On 2-plane depth-stencil formats, returns independent
+/// plane-0 (depth) and plane-1 (stencil) states so `READ_ONLY_DEPTH` with
+/// writable stencil transitions each plane accurately.
+pub(crate) fn depth_plane_states(
+    texture: &ID3D12Resource,
+    desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+) -> (u32, Option<u32>) {
+    // D16_UNORM (55), D32_FLOAT (40), R32_TYPELESS (39), R16_TYPELESS (53).
+    const ONE_PLANE: [i32; 4] = [55, 40, 39, 53];
     let Some(desc) = desc else {
-        return DEPTH_WRITE;
+        return (DEPTH_WRITE, None);
     };
     let format = if desc.Format.0 == 0 {
         // SAFETY: a live texture; a view without a format has its own.
@@ -6397,14 +6427,22 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     } else {
         desc.Format.0
     };
-    let mut needed = D3D12_DSV_FLAG_READ_ONLY_DEPTH.0;
-    if !ONE_PLANE.contains(&format) {
-        needed |= D3D12_DSV_FLAG_READ_ONLY_STENCIL.0;
+    let depth_ro = desc.Flags.0 & D3D12_DSV_FLAG_READ_ONLY_DEPTH.0 != 0;
+    let depth_st = if depth_ro { DEPTH_READ } else { DEPTH_WRITE };
+    if ONE_PLANE.contains(&format) || crate::resource::plane_count(format) < 2 {
+        return (depth_st, None);
     }
-    if desc.Flags.0 & needed == needed {
-        DEPTH_READ
-    } else {
-        DEPTH_WRITE
+    let stencil_ro = desc.Flags.0 & D3D12_DSV_FLAG_READ_ONLY_STENCIL.0 != 0;
+    let stencil_st = if stencil_ro { DEPTH_READ } else { DEPTH_WRITE };
+    (depth_st, Some(stencil_st))
+}
+
+#[cfg(test)]
+fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
+    match depth_plane_states(texture, desc) {
+        (d, None) => d,
+        (d, Some(s)) if d == DEPTH_READ && s == DEPTH_READ => DEPTH_READ,
+        _ => DEPTH_WRITE,
     }
 }
 

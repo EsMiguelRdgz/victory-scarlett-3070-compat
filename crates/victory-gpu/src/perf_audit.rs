@@ -1529,3 +1529,208 @@ fn perf_audit_b_dynamic_allocator() {
         }
     }
 }
+
+/// Phase 5 (M3D): Representative synthetic submission, transition, and
+/// cross-queue transfer benchmark for baseline vs M3D A/B comparison.
+#[test]
+#[ignore]
+fn perf_audit_m3d_queue_and_subresource() {
+    use windows::core::Interface;
+    if !run_with_watchdog(600) {
+        return;
+    }
+    let scale: usize = std::env::var("VICTORY_M3D_BENCH_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(10).max(1);
+    let Some(host) = crate::host::host() else {
+        eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+        return;
+    };
+    const REPS: usize = 3;
+    println!("=== M3D Phase 5: Queue Sync & Subresource Transition Benchmark ===");
+
+    // Create 32 synthetic guest textures (64x64 RGBA8, 4 mip levels) backed by host copies.
+    let mut textures = Vec::new();
+    for _ in 0..32usize {
+        let r = crate::resource::test_texture_2d(64, 64, 1, 4, 28, 1); // R8G8B8A8_UNORM, ALLOW_RENDER_TARGET
+        let _ = crate::resource::host_copy(r).expect("WARP host texture");
+        textures.push(r);
+    }
+
+    for rep in 1..=REPS {
+        // 1. Resource transition recording overhead (32 textures x 8 state changes = 256 transitions).
+        let mut trans_ns = Vec::with_capacity(64);
+        let list = host.new_list().expect("new list");
+        for iter in 0..(10 + 64 * scale) {
+            let t0 = Instant::now();
+            for &tex in &textures {
+                let st = if iter % 2 == 0 { 0x4 } else { 0x80 }; // RENDER_TARGET <-> PIXEL_SHADER_RESOURCE
+                crate::list::ensure_state(&list, tex, st);
+            }
+            let elapsed = t0.elapsed().as_nanos() as u64;
+            if iter >= 10 {
+                trans_ns.push(elapsed);
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        record_stats(
+            "m3d_transition",
+            "M3D.1_whole_transitions_32tex",
+            rep,
+            summarize(&mut trans_ns),
+            ",\"textures\":32",
+        );
+
+        // 2. Direct-queue submission & prelude overhead (25 submissions touching 8 textures).
+        let mut submit_ns = Vec::with_capacity(25);
+        for iter in 0..(5 + 25 * scale) {
+            let l = host.new_list().expect("sub list");
+            let st = if iter % 2 == 0 { 0x400 } else { 0x80 };
+            for &tex in &textures[..8] {
+                crate::list::ensure_state(&l, tex, st);
+            }
+            l.close();
+            let t0 = Instant::now();
+            host.execute(&[&l]);
+            let elapsed = t0.elapsed().as_nanos() as u64;
+            if iter >= 5 {
+                submit_ns.push(elapsed);
+            }
+        }
+        record_stats(
+            "m3d_submit",
+            "M3D.2_direct_submit_8tex_prelude",
+            rep,
+            summarize(&mut submit_ns),
+            ",\"textures\":8",
+        );
+
+        // 3. Cross-queue COPY -> DIRECT transfer with explicit GPU Signal/Wait (1 MiB x 16 transfers).
+        const XFER_BYTES: u64 = 1 << 20;
+        let copy_queue: ID3D12CommandQueue = unsafe {
+            host.device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                    ..Default::default()
+                })
+                .expect("copy queue")
+        };
+        let copy_alloc: ID3D12CommandAllocator = unsafe {
+            host.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+                .expect("copy alloc")
+        };
+        let copy_list: ID3D12GraphicsCommandList = unsafe {
+            host.device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &copy_alloc, None)
+                .expect("copy list")
+        };
+        unsafe { copy_list.Close().unwrap() };
+        let copy_fence: ID3D12Fence = unsafe {
+            host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("copy fence")
+        };
+        let (src_up, _) = host.upload_buffer(XFER_BYTES).expect("up");
+        let dst_rb = host.read_back_buffer(XFER_BYTES).expect("rb");
+        let mid_buf: ID3D12Resource = unsafe {
+            let mut r: Option<ID3D12Resource> = None;
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: XFER_BYTES,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut r,
+                )
+                .expect("mid buf");
+            r.unwrap()
+        };
+        let mut xfer_ns = Vec::with_capacity(16);
+        let mut fence_val = 0u64;
+        let xfers = 4 + 16 * scale;
+        let mut wall_start = Instant::now();
+        for iter in 0..xfers {
+            if iter == 4 {
+                wall_start = Instant::now();
+            }
+            let t0 = Instant::now();
+            fence_val += 1;
+            unsafe {
+                copy_alloc.Reset().unwrap();
+                copy_list.Reset(&copy_alloc, None).unwrap();
+                copy_list.CopyBufferRegion(&mid_buf, 0, &src_up, 0, XFER_BYTES);
+                copy_list.Close().unwrap();
+                copy_queue.ExecuteCommandLists(&[Some(copy_list.cast().unwrap())]);
+                copy_queue.Signal(&copy_fence, fence_val).unwrap();
+                host.queue().Wait(&copy_fence, fence_val).unwrap();
+            }
+            let dlist = host.new_list().expect("dlist");
+            unsafe {
+                dlist.list.CopyBufferRegion(&dst_rb, 0, &mid_buf, 0, XFER_BYTES);
+            }
+            dlist.close();
+            host.execute(&[&dlist]);
+            let elapsed = t0.elapsed().as_nanos() as u64;
+            if iter >= 4 {
+                xfer_ns.push(elapsed);
+            }
+        }
+        let wall_s = wall_start.elapsed().as_secs_f64();
+        let mb_s = ((xfers - 4) as f64 * (XFER_BYTES as f64) / (1024.0 * 1024.0)) / wall_s.max(1e-9);
+        record_stats(
+            "m3d_cross_queue",
+            "M3D.3_copy_to_direct_1mib_xfer",
+            rep,
+            summarize(&mut xfer_ns),
+            &format!(",\"mib_per_sec\":{mb_s:.1}"),
+        );
+    }
+
+    // M3D.4 (M3D-R): textures in mixed states. Each iteration moves one level
+    // of each of 32 four-level textures on its own, then all back to
+    // whole-resource use (one barrier per differing level), and submits.
+    let mut mixed_textures = Vec::new();
+    for _ in 0..32usize {
+        let r = crate::resource::test_texture_2d(64, 64, 1, 4, 28, 1);
+        let _ = crate::resource::host_copy(r).expect("WARP host texture");
+        mixed_textures.push(r);
+    }
+    for rep in 1..=REPS {
+        let mut record_ns = Vec::new();
+        let mut submit_ns = Vec::new();
+        for iter in 0..(5 + 25 * scale) {
+            let l = host.new_list().expect("mixed list");
+            let t0 = Instant::now();
+            for &tex in &mixed_textures {
+                let _ = crate::list::ensure_subresource_state(&l, tex, (iter % 4) as u32, 0x80);
+                let _ = crate::list::ensure_state(&l, tex, 0x4);
+            }
+            let recorded = t0.elapsed().as_nanos() as u64;
+            l.close();
+            let t1 = Instant::now();
+            host.execute(&[&l]);
+            let submitted = t1.elapsed().as_nanos() as u64;
+            if iter >= 5 {
+                record_ns.push(recorded);
+                submit_ns.push(submitted);
+            }
+        }
+        record_stats("m3d_mixed", "M3D.4_mixed_record_32tex", rep, summarize(&mut record_ns), ",\"textures\":32");
+        record_stats("m3d_mixed", "M3D.4_mixed_submit_32tex", rep, summarize(&mut submit_ns), ",\"textures\":32");
+    }
+    for r in mixed_textures {
+        release_com(r);
+    }
+
+    for r in textures {
+        release_com(r);
+    }
+}
