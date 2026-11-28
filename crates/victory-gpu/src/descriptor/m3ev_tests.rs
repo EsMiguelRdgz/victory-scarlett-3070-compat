@@ -606,17 +606,29 @@ fn v3_bounded_create_use_release_cycles() {
     const CHILD: &str = "M3EV_STABILITY_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let name = std::thread::current().name().unwrap().to_owned();
+        // The child's output is captured, not inherited: its own libtest
+        // status lines would otherwise interleave with this harness's.
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([&name, "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD, "1")
             .env("VICTORY_D3D12_WARP", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("spawn the stability child");
+        let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                text
+            })
+        };
+        let out = drain(Box::new(child.stdout.take().unwrap()));
+        let err = drain(Box::new(child.stderr.take().unwrap()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        loop {
+        let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "stability child: {status}");
-                return;
+                break status;
             }
             if std::time::Instant::now() >= deadline {
                 let _ = child.kill();
@@ -624,7 +636,27 @@ fn v3_bounded_create_use_release_cycles() {
                 panic!("WATCHDOG: the stability child ran past 300 s");
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let (out, err) = (out.join().unwrap(), err.join().unwrap());
+        for line in out
+            .lines()
+            .filter(|l| l.contains("M3EV_STABILITY") || l.contains("VICTORY_UNAVAILABLE"))
+        {
+            println!(
+                "{}",
+                &line[line
+                    .find("M3EV_STABILITY")
+                    .or(line.find("VICTORY_UNAVAILABLE"))
+                    .unwrap()..]
+            );
         }
+        assert!(
+            status.success(),
+            "stability child: {status}
+{out}
+{err}"
+        );
+        return;
     }
     let Some(host) = crate::host::host() else {
         println!("VICTORY_UNAVAILABLE: WARP host device required");
