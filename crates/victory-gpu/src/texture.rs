@@ -306,18 +306,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
-        let state = crate::host::legal_state(texture, COPY_SOURCE);
-        let barrier = crate::host::transition(
-            texture,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(state as i32),
-        );
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
-        before
-    });
-    if !new_source && before.is_none() {
+    // M3D-R P1: a source in mixed states records one transition per
+    // subresource that differs. Before, those were dropped and the read
+    // counted as "no change since the last copy", so the copy itself was
+    // skipped and the placed view kept stale texels.
+    let before = crate::list::ensure_state(list, source, COPY_SOURCE);
+    if !new_source && before.is_empty() {
         return true;
     }
     card_writes(list, placed, &to, None);
@@ -367,10 +361,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
-    if let Some(before) = before
-        && before & TARGET_OR_UNORDERED != 0
-    {
-        crate::list::ensure_state(list, source, before);
+    for (subresource, before) in before {
+        if before & TARGET_OR_UNORDERED != 0 {
+            crate::list::ensure_subresource_state(list, source, subresource, before);
+        }
     }
     true
 }

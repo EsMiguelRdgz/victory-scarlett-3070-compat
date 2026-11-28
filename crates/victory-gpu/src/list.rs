@@ -926,20 +926,25 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// Moves a specific subresource (or `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`)
 /// of a title texture's host copy to `state` in the list, if needed (P6-C1).
 #[cfg(windows)]
+///
+/// Returns every `(subresource, before)` transition recorded inline (empty:
+/// none needed here, or the list's prelude brings the texture there at
+/// submission). A texture in mixed states yields one per subresource that
+/// differs; none of them is ever dropped (M3D-R P1).
 pub(crate) fn ensure_subresource_state(
     list: &crate::host::HostList,
     resource: This,
     subresource: u32,
     state: u32,
-) {
+) -> Vec<(u32, u32)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES as State};
-    if let Some((texture, legal_wanted, transitions)) =
-        list.transition_subresource(resource, subresource, state)
-        && !transitions.is_empty()
-    {
+    let Some((texture, legal_wanted, transitions)) = list.transition_subresource(resource, subresource, state) else {
+        return Vec::new();
+    };
+    if !transitions.is_empty() {
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = transitions
-            .into_iter()
-            .map(|(sub, before)| {
+            .iter()
+            .map(|&(sub, before)| {
                 crate::host::transition_subresource_barrier(
                     texture,
                     sub,
@@ -951,17 +956,19 @@ pub(crate) fn ensure_subresource_state(
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&barriers) };
     }
+    transitions
 }
 
-/// Moves a title texture's host copy to `state` in the list, if needed.
+/// Moves a title texture's host copy to `state` in the list, if needed:
+/// the transitions recorded, as [`ensure_subresource_state`].
 #[cfg(windows)]
-pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
+pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) -> Vec<(u32, u32)> {
     ensure_subresource_state(
         list,
         resource,
         windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
         state,
-    );
+    )
 }
 
 #[cfg(windows)]
@@ -1532,16 +1539,11 @@ extern "system" fn clear_rtv(
         });
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(Some(&texture), record.desc().as_ref());
+        // M3D-R P1: every subresource that is not a render target yet moves
+        // (one barrier per differing subresource of a texture in mixed states).
+        ensure_state(list, record.resource, RENDER_TARGET);
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
-                    &texture,
-                    State(before as i32),
-                    State(RENDER_TARGET as i32),
-                )]);
-            }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
