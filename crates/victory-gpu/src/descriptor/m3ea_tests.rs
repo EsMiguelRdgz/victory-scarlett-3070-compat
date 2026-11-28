@@ -12,7 +12,7 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{Interface, s};
+use windows::core::s;
 
 use super::super::View;
 use super::super::views::{NORMALIZED, REFUSED, Refusal};

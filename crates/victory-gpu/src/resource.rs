@@ -4541,6 +4541,7 @@ pub(crate) fn test_texture_2d(
 /// (M3E-A, tests) A committed title texture of any dimension (2 1D, 3 2D,
 /// 4 3D) and sample count; `None` where the host refuses it.
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)] // one per field of the title's description
 pub(crate) fn test_texture(
     dimension: u32,
     width: u64,
