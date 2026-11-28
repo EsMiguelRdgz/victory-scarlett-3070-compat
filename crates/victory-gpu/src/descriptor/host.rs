@@ -4644,11 +4644,12 @@ fn buffer_uav(
 /// resource's permission, of typed depth, and in another format than a
 /// typed resource's. A view in another format of a typed texture's family
 /// keeps it where D3D12 allows the cast (an sRGB view of UNORM decodes
-/// sRGB); casts it refuses (float with non-float, SNORM with UNORM) take
-/// the texture's format. shortcut: such a view reads the texture's
-/// numbers, not its bits reinterpreted.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
-    use crate::resource::{DEPTH_FORMATS, family};
+/// sRGB, or relaxed bit-reinterpretation under `CastingFullyTypedFormatSupported`);
+/// (M3E-B E3) typeless view formats and casts D3D12 refuses (float with
+/// non-float, SNORM with UNORM) are refused so the slot receives a typed
+/// null view rather than silently falling back to the resource's format.
+pub(super) fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+    use crate::resource::{DEPTH_FORMATS, family, is_typeless, srgb_linear};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let allowed = if unordered {
@@ -4669,19 +4670,21 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         );
         return false;
     }
-    // Every family has more than one format, its typeless one first.
-    let typeless = family(own) == own && family(own + 1) == own;
+    let typeless = is_typeless(own);
     if let Some(format) = format.as_deref_mut()
         && unordered
-        && let Some(&(_, linear)) = crate::resource::SRGB
-            .iter()
-            .find(|&&(s, _)| s == format.0 as u32)
+        && let Some(linear) = srgb_linear(format.0 as u32)
     {
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
         return !typeless;
+    }
+    // (M3E-B E3) D3D12 never permits a typeless format on a texture SRV/UAV.
+    if is_typeless(view) {
+        once!(view, own, "typeless view format");
+        return false;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -4695,14 +4698,16 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         once!(view, own, "view format of another family");
         return false;
     }
-    // A typed texture: views in another format of its family keep their
-    // format where D3D12 allows the cast (relaxed format casting,
-    // `crate::resource::cast_allowed`); others take the texture's.
-    if let Some(format) = format
-        && !typeless
+    // (M3E-B E3) A typed texture viewed in another format of its family:
+    // keep the view format where D3D12 allows relaxed casting
+    // (`crate::resource::cast_allowed` + `CastingFullyTypedFormatSupported`);
+    // refuse disallowed casts instead of silently substituting `d.Format`.
+    if !typeless
+        && view != own
         && !(crate::resource::cast_allowed(view, own) && casts_typed(texture))
     {
-        *format = d.Format;
+        once!(view, own, "disallowed format cast on typed texture");
+        return false;
     }
     true
 }
@@ -5533,13 +5538,22 @@ pub(crate) enum NullKind {
 pub(crate) fn null_kind(view: &View) -> NullKind {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     let texture = |words: &[u32; 10]| null_srv_desc(words).map_or(NullKind::Unknown, NullKind::Texture);
-    // Unordered views: whether a buffer, and the title's view dimension.
-    let (buffer, dimension) = match view {
-        View::Unordered(r, _, desc) => (
-            is_buffer(r) || desc.is_some_and(|d| d[1] == 1),
-            desc.map(|d| d[1]),
-        ),
-        View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
+    // (M3E-B TD-M3EA-9) Unordered views: whether a buffer, the view dimension,
+    // and the typed format (falling back to `whole_view_words` when no desc).
+    let (buffer, dimension, format) = match view {
+        View::Unordered(r, _, desc) => {
+            let whole = desc
+                .is_none()
+                .then(|| crate::resource::whole_view_words(*r as crate::object::This))
+                .flatten();
+            let words = desc.as_ref().or(whole.as_ref());
+            (
+                is_buffer(r) || desc.is_some_and(|d| d[1] == 1),
+                words.map(|w| w[1]),
+                words.map(|w| w[0]),
+            )
+        }
+        View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1]), Some(desc[0])),
         // Shader views of buffers read nothing through a null buffer view:
         // a null 2D view where the shader expects a buffer is a mismatch
         // the hardware does not survive in general (GPU-based validation
@@ -5560,12 +5574,12 @@ pub(crate) fn null_kind(view: &View) -> NullKind {
     };
     NullKind::Unordered(if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
+            Format: null_uav_format(format),
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             ..Default::default()
         }
     } else {
-        null_uav_desc(dimension)
+        null_uav_desc(dimension, format)
     })
 }
 
@@ -5590,13 +5604,34 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     }
 }
 
+/// (M3E-B TD-M3EA-9) Typed format for a null UAV: preserves the title's typed
+/// format (mapping sRGB to its linear twin, since D3D12 forbids sRGB UAVs),
+/// falling back to `DXGI_FORMAT_R32_UINT` for unknown, typeless, depth,
+/// block-compressed, 96-bit, or BGRX formats.
+fn null_uav_format(raw: Option<u32>) -> DXGI_FORMAT {
+    let Some(raw) = raw else {
+        return DXGI_FORMAT_R32_UINT;
+    };
+    let mut fmt = crate::resource::pc_format(raw);
+    if let Some(linear) = crate::resource::srgb_linear(fmt) {
+        fmt = linear;
+    }
+    let valid_uav = (crate::resource::numbers(fmt).is_some() || fmt == 26)
+        && !matches!(fmt, 6..=8 | 70..=84 | 88 | 94..=99);
+    if valid_uav {
+        DXGI_FORMAT(fmt as i32)
+    } else {
+        DXGI_FORMAT_R32_UINT
+    }
+}
+
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
 /// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24).
-fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: null_uav_format(format),
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };
@@ -5814,15 +5849,15 @@ mod tests {
     /// wind field), and is 2D when the title names none.
     #[test]
     fn null_uavs_keep_the_titles_dimension() {
-        let d = null_uav_desc(Some(8));
+        let d = null_uav_desc(Some(8), None);
         assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
         // SAFETY: the member the dimension names.
         assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, u32::MAX);
-        let d = null_uav_desc(Some(5));
+        let d = null_uav_desc(Some(5), None);
         assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
         // SAFETY: the member the dimension names.
         assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 1);
-        let dimension = |d| null_uav_desc(d).ViewDimension;
+        let dimension = |d| null_uav_desc(d, None).ViewDimension;
         assert_eq!(dimension(Some(2)), D3D12_UAV_DIMENSION_TEXTURE1D);
         assert_eq!(dimension(Some(4)), D3D12_UAV_DIMENSION_TEXTURE2D);
         assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
@@ -7042,9 +7077,9 @@ mod format_view_tests {
     /// A view in another format of a typed texture's family keeps its
     /// format where D3D12 allows the cast: an sRGB view of a UNORM texture
     /// decodes sRGB, a UNORM view of an sRGB texture does not, an integer
-    /// view of a UNORM texture reads integers. Casts D3D12 refuses (float
-    /// with non-float, SNORM with UNORM) take the texture's format, as
-    /// before.
+    /// view of a UNORM texture reads integers. (M3E-B E3) Casts D3D12 refuses
+    /// (float with non-float, SNORM with UNORM) are refused (`fits` returns
+    /// false) instead of silently substituting the texture's format.
     #[test]
     fn warp_a_view_of_a_typed_texture_keeps_an_allowed_cast() {
         let Some(mut warp) = Warp::new() else {
@@ -7053,16 +7088,14 @@ mod format_view_tests {
         if !warp.require_typed_casting() {
             return;
         }
-        let cases: [(DXGI_FORMAT, DXGI_FORMAT, DXGI_FORMAT); 6] = [
+        let allowed: [(DXGI_FORMAT, DXGI_FORMAT, DXGI_FORMAT); 4] = [
             (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
             (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
             (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
             (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UINT),
-            (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_FLOAT),
-            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
         ];
         let mut wrong = Vec::new();
-        for (own, view, want) in cases {
+        for (own, view, want) in allowed {
             let tex = warp.texture(&tex_desc(own, 64, 4, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None);
             let mut format = view;
             assert!(fits(&tex, Some(&mut format), false), "texture {} view {}", own.0, view.0);
@@ -7072,6 +7105,20 @@ mod format_view_tests {
             }
         }
         assert!(wrong.is_empty(), "views that lost their format (texture, view, host view): {wrong:?}");
+        let refused: [(DXGI_FORMAT, DXGI_FORMAT); 2] = [
+            (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_SNORM),
+        ];
+        for (own, view) in refused {
+            let tex = warp.texture(&tex_desc(own, 64, 4, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None);
+            let mut format = view;
+            assert!(
+                !fits(&tex, Some(&mut format), false),
+                "disallowed cast texture {} view {} must be refused",
+                own.0,
+                view.0
+            );
+        }
         // What the kept sRGB view reads: the generated ramp, decoded.
         let (w, h) = (64u32, 4u32);
         let tex = warp.texture(&tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, w.into(), h, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None);

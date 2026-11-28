@@ -709,8 +709,26 @@ pub(crate) fn alpha_implied(title: u32, host: u32) -> bool {
     lacks_alpha(title) && stores_alpha(host)
 }
 
-/// sRGB formats and their linear twins.
-pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
+/// Whether `format` is the typeless head of a DXGI format family.
+pub(crate) fn is_typeless(format: u32) -> bool {
+    format != 0 && family(format) == format && family(format + 1) == format
+}
+
+/// sRGB formats and their linear twins (M3E-B E5: includes BC1/BC2/BC3/BC7).
+pub(crate) const SRGB: [(u32, u32); 7] = [
+    (29, 28), // R8G8B8A8_UNORM_SRGB -> R8G8B8A8_UNORM
+    (72, 71), // BC1_UNORM_SRGB -> BC1_UNORM
+    (75, 74), // BC2_UNORM_SRGB -> BC2_UNORM
+    (78, 77), // BC3_UNORM_SRGB -> BC3_UNORM
+    (91, 87), // B8G8R8A8_UNORM_SRGB -> B8G8R8A8_UNORM
+    (93, 88), // B8G8R8X8_UNORM_SRGB -> B8G8R8X8_UNORM
+    (99, 98), // BC7_UNORM_SRGB -> BC7_UNORM
+];
+
+/// The linear UNORM twin of an sRGB DXGI format, if `format` is sRGB.
+pub(crate) fn srgb_linear(format: u32) -> Option<u32> {
+    SRGB.iter().find(|&&(s, _)| s == format).map(|&(_, l)| l)
+}
 
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
@@ -3969,6 +3987,45 @@ impl Drop for Resource {
             );
         }
     }
+}
+
+/// (M3E-B test helper) Creates a committed guest texture resource with the
+/// given dimension, depth/array size, and DXGI format.
+#[cfg(test)]
+pub(crate) fn test_committed_texture(dimension: u32, depth_or_array: u16, format: u32) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let desc = ResourceDesc {
+        dimension,
+        alignment: 0,
+        width: 4,
+        height: 4,
+        depth_or_array_size: depth_or_array,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 4, // ALLOW_UNORDERED_ACCESS
+    };
+    let mut out: This = std::ptr::null_mut();
+    let hr = create_committed(
+        std::ptr::null_mut(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, crate::object::S_OK, "create guest texture dim={dimension} fmt={format}");
+    out
 }
 
 pub(crate) extern "system" fn create_committed(
