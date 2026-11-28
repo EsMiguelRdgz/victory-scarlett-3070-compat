@@ -4681,8 +4681,18 @@ pub(super) fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT
     if view == 0 {
         return !typeless;
     }
-    // (M3E-B E3) D3D12 never permits a typeless format on a texture SRV/UAV.
+    // (M3E-B-R R1) A typeless view format over a typed resource of the same
+    // family normalizes to the resource's concrete typed format (just as
+    // DXGI_FORMAT_UNKNOWN does), without creating a native typeless descriptor
+    // or performing an unsupported numerical conversion. Typeless views of
+    // typeless resources or of another family are refused.
     if is_typeless(view) {
+        if !typeless && family(view) == family(own) {
+            if let Some(format) = format {
+                *format = d.Format;
+            }
+            return true;
+        }
         once!(view, own, "typeless view format");
         return false;
     }
@@ -4962,6 +4972,11 @@ fn make_twinned(
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                    super::views::refused(
+                        super::views::ViewKind::Shader,
+                        super::views::Refusal::Format,
+                        desc.as_ref().map_or(0, |d| d.ViewDimension.0),
+                    );
                     return None;
                 }
                 // A stand-in with alpha for a format without (R9G9B9E5 in
@@ -5071,6 +5086,11 @@ fn make_twinned(
                 None => texture,
             };
             if !fits(&texture, desc.as_mut().map(|d| &mut d.Format), true) {
+                super::views::refused(
+                    super::views::ViewKind::Unordered,
+                    super::views::Refusal::Format,
+                    desc.as_ref().map_or(0, |d| d.ViewDimension.0),
+                );
                 return None;
             }
             // (M3E-A E2) As shader views: of the resource the view names.

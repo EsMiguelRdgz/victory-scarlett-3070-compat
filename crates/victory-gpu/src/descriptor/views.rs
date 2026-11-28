@@ -60,10 +60,12 @@ pub(crate) enum Refusal {
     /// No description for a typeless resource (D3D12 requires one to give
     /// the view a format).
     Typeless = 5,
+    /// Incompatible or disallowed view format (`descriptor::host::fits`).
+    Format = 6,
 }
 
 /// Views refused since the start, by [`Refusal`].
-pub(crate) static REFUSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static REFUSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// `ArraySize`/`NumCubes` of `-1` written out as the remaining count.
 pub(crate) static NORMALIZED: AtomicU64 = AtomicU64::new(0);

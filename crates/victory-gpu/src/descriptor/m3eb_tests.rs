@@ -243,8 +243,8 @@ fn m3eb_e3_format_compatibility_matrix_and_warp_readbacks() {
         ),
         (
             DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_FORMAT_R8G8B8A8_TYPELESS,
-            "typeless view of typed",
+            DXGI_FORMAT_R32_TYPELESS,
+            "cross-family typeless view of typed",
         ),
         (
             DXGI_FORMAT_R32_TYPELESS,
@@ -778,6 +778,168 @@ fn m3eb_td_m3ea_9_null_uav_preserves_format_and_whole_texture_dimension() {
             warp.device.GetDeviceRemovedReason().is_ok(),
             "WARP device removed after creating typed null UAVs"
         );
+    }
+}
+
+/// (M3E-B-R R1 & R2)
+/// - R1: Same-family typeless view requests over a typed resource normalize to
+///   the resource's concrete typed format (`*format = d.Format`), produce exact
+///   numerical readbacks on WARP, and never create a native typeless descriptor.
+///   Cross-family typeless views, typeless views of typeless resources, and
+///   disallowed typed casts remain refused.
+/// - R2: Format refusals in `make_twinned` (`HostHeap::make_at`) for both SRVs
+///   and UAVs increment `views::REFUSED[Refusal::Format]`; normalized valid
+///   views succeed without incrementing the refusal counter.
+#[test]
+fn m3eb_r1_typed_resource_typeless_view_normalization_and_r2_format_refusal_accounting() {
+    let Some(mut warp) = Warp::new() else {
+        return;
+    };
+    let (w, h) = (4u32, 4u32);
+
+    // --- R1: Same-family typeless view over typed RGBA8_UNORM ---
+    let rgba = warp.texture(
+        &tex_desc(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            w.into(),
+            h,
+            D3D12_RESOURCE_FLAG_NONE,
+        ),
+        D3D12_RESOURCE_STATE_COMMON,
+        None,
+    );
+    warp.barrier(&rgba, D3D12_RESOURCE_STATE_COMMON, SR);
+    let rgba_bytes: Vec<u8> = [64u8, 128, 192, 255].repeat((w * h) as usize);
+    warp.upload(&rgba, 0, &rgba_bytes, SR);
+
+    let mut norm_rgba = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    assert!(fits(&rgba, Some(&mut norm_rgba), false));
+    assert_eq!(norm_rgba, DXGI_FORMAT_R8G8B8A8_UNORM);
+    let px = warp.load_texels(&rgba, srv_2d(norm_rgba, IDENTITY), w, h);
+    for (ch, want) in [64.0 / 255.0, 128.0 / 255.0, 192.0 / 255.0, 1.0]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            (px[0][ch] - want).abs() < 1e-3,
+            "RGBA8_UNORM normalized from R8G8B8A8_TYPELESS ch {ch}: got {}, want {want}",
+            px[0][ch]
+        );
+    }
+
+    // --- R1: Same-family typeless view over typed R32_FLOAT ---
+    let r32f = warp.texture(
+        &tex_desc(DXGI_FORMAT_R32_FLOAT, w.into(), h, D3D12_RESOURCE_FLAG_NONE),
+        D3D12_RESOURCE_STATE_COMMON,
+        None,
+    );
+    warp.barrier(&r32f, D3D12_RESOURCE_STATE_COMMON, SR);
+    let fvals: [f32; 16] = [
+        1.5, -3.25, 0.5, 7.0, 1.5, -3.25, 0.5, 7.0, 1.5, -3.25, 0.5, 7.0, 1.5, -3.25, 0.5, 7.0,
+    ];
+    let fbytes: Vec<u8> = fvals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    warp.upload(&r32f, 0, &fbytes, SR);
+
+    let mut norm_r32 = DXGI_FORMAT_R32_TYPELESS;
+    assert!(fits(&r32f, Some(&mut norm_r32), false));
+    assert_eq!(norm_r32, DXGI_FORMAT_R32_FLOAT);
+    let fpx = warp.load_texels(&r32f, srv_2d(norm_r32, IDENTITY), w, h);
+    for (i, &want) in fvals.iter().enumerate() {
+        assert!(
+            (fpx[i][0] - want).abs() < 1e-6,
+            "R32_FLOAT normalized from R32_TYPELESS texel {i}: got {}, want {want}",
+            fpx[i][0]
+        );
+    }
+
+    // --- R1: Unsupported combinations remain refused ---
+    let mut cross_typeless = DXGI_FORMAT_R32_TYPELESS;
+    assert!(!fits(&rgba, Some(&mut cross_typeless), false));
+    let mut disallowed_cast = DXGI_FORMAT_R32_UINT;
+    assert!(!fits(&r32f, Some(&mut disallowed_cast), false));
+    let typeless_tex = warp.texture(
+        &tex_desc(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            w.into(),
+            h,
+            D3D12_RESOURCE_FLAG_NONE,
+        ),
+        D3D12_RESOURCE_STATE_COMMON,
+        None,
+    );
+    let mut both_typeless = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    assert!(!fits(&typeless_tex, Some(&mut both_typeless), false));
+
+    // --- R2: Production-path format refusal accounting via HostHeap::make_at ---
+    let Some(host) = crate::host::host() else {
+        eprintln!("VICTORY_UNAVAILABLE: WARP Host device required");
+        return;
+    };
+    let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+    let host_heap = crate::descriptor::heap(heap_obj)
+        .host()
+        .expect("WARP host view heap");
+    let slot = host_heap.dynamic(1).expect("dynamic descriptor slot");
+
+    // Committed guest 2D texture in typed R32_FLOAT (41) with ALLOW_UNORDERED_ACCESS.
+    let guest_tex = crate::resource::test_committed_texture(3, 1, 41);
+
+    let mut disallowed_srv = [0u32; 10];
+    disallowed_srv[0] = 42; // R32_UINT (disallowed cast from R32_FLOAT)
+    disallowed_srv[1] = 4; // TEXTURE2D
+    disallowed_srv[2] = IDENTITY;
+    disallowed_srv[5] = 1; // MipLevels
+
+    let mut disallowed_uav = [0u32; 10];
+    disallowed_uav[0] = 42; // R32_UINT (disallowed cast from R32_FLOAT)
+    disallowed_uav[1] = 4; // TEXTURE2D
+
+    let mut normalized_srv = [0u32; 10];
+    normalized_srv[0] = 39; // R32_TYPELESS (same-family typeless on typed R32_FLOAT -> normalized)
+    normalized_srv[1] = 4; // TEXTURE2D
+    normalized_srv[2] = IDENTITY;
+    normalized_srv[5] = 1; // MipLevels
+
+    let before = views::REFUSED[Refusal::Format as usize].load(Relaxed);
+
+    host_heap.make_at(
+        slot,
+        &View::Shader(guest_tex as usize, Some(disallowed_srv)),
+    );
+    assert_eq!(
+        views::REFUSED[Refusal::Format as usize].load(Relaxed) - before,
+        1,
+        "SRV format refusal must increment REFUSED[Refusal::Format]"
+    );
+
+    host_heap.make_at(
+        slot,
+        &View::Unordered(guest_tex as usize, 0, Some(disallowed_uav)),
+    );
+    assert_eq!(
+        views::REFUSED[Refusal::Format as usize].load(Relaxed) - before,
+        2,
+        "UAV format refusal must increment REFUSED[Refusal::Format]"
+    );
+
+    host_heap.make_at(
+        slot,
+        &View::Shader(guest_tex as usize, Some(normalized_srv)),
+    );
+    assert_eq!(
+        views::REFUSED[Refusal::Format as usize].load(Relaxed) - before,
+        2,
+        "successful R1 normalization must not increment REFUSED[Refusal::Format]"
+    );
+
+    host_heap.release(slot, 1);
+    crate::object::release(guest_tex);
+    crate::object::release(heap_obj);
+
+    // SAFETY: live WARP devices.
+    unsafe {
+        assert!(warp.device.GetDeviceRemovedReason().is_ok());
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
     }
 }
 
