@@ -615,6 +615,9 @@ pub(crate) struct State {
     root_uav_slots: std::collections::HashMap<(u64, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// Whether this recording's dynamic ranges have been counted in closed-list
+    /// retention telemetry (`Close` called and not yet reclaimed).
+    closed_retained: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
@@ -1097,13 +1100,36 @@ fn mix(h: &mut u64, x: u64) {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+        if !self.dynamic.is_empty() {
+            let started = std::time::Instant::now();
+            if self.closed_retained {
+                let ranges = self.dynamic.len() as u64;
+                let slots: u64 = self.dynamic.iter().map(|&(_, _, n)| u64::from(n)).sum();
+                self.closed_retained = false;
+                crate::descriptor::host::note_closed_released(ranges, slots);
+            }
+            for &(heap, first, n) in &self.dynamic {
+                crate::descriptor::release_dynamic(heap, first, n);
+            }
+            crate::descriptor::host::note_reclaim_ns(started.elapsed().as_nanos() as u64);
+        } else if self.closed_retained {
+            self.closed_retained = false;
         }
     }
 }
 
 impl State {
+    /// Accounts this recording's dynamic descriptor ranges in closed-recording
+    /// retention telemetry when `ID3D12GraphicsCommandList::Close` is called.
+    pub(crate) fn mark_closed_retained(&mut self) {
+        if !self.closed_retained && !self.dynamic.is_empty() {
+            let ranges = self.dynamic.len() as u64;
+            let slots: u64 = self.dynamic.iter().map(|&(_, _, n)| u64::from(n)).sum();
+            self.closed_retained = true;
+            crate::descriptor::host::note_closed_retained(ranges, slots);
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -1119,8 +1145,20 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
+        if !self.dynamic.is_empty() {
+            let started = std::time::Instant::now();
+            if self.closed_retained {
+                let ranges = self.dynamic.len() as u64;
+                let slots: u64 = self.dynamic.iter().map(|&(_, _, n)| u64::from(n)).sum();
+                self.closed_retained = false;
+                crate::descriptor::host::note_closed_released(ranges, slots);
+            }
+            for (heap, first, n) in self.dynamic.drain(..) {
+                crate::descriptor::release_dynamic(heap, first, n);
+            }
+            crate::descriptor::host::note_reclaim_ns(started.elapsed().as_nanos() as u64);
+        } else if self.closed_retained {
+            self.closed_retained = false;
         }
         self.fresh_tables.clear();
         self.entry_memo.clear();
