@@ -58,6 +58,8 @@ mod host;
 #[cfg(all(test, windows))]
 #[path = "../../../tests/support/hardware_gpu.rs"]
 mod hardware_gpu;
+#[cfg(all(test, windows))]
+mod m3d_tests;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

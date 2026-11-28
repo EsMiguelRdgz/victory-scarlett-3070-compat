@@ -4892,7 +4892,7 @@ impl Host {
         Self::confirmed_wait(&self.fence, target, event, label)
     }
 
-    fn confirmed_wait(fence: &ID3D12Fence, target: u64, event: HANDLE, label: &str) -> bool {
+    pub(crate) fn confirmed_wait(fence: &ID3D12Fence, target: u64, event: HANDLE, label: &str) -> bool {
         // SAFETY: `fence` is a live queue fence; `event` is a caller-supplied
         // event handle whose failure is handled via the returned `Result`.
         unsafe {

@@ -6412,7 +6412,7 @@ fn bound_format(texture: &ID3D12Resource, described: Option<DXGI_FORMAT>) -> u32
 /// returns `(state, None)`. On 2-plane depth-stencil formats, returns independent
 /// plane-0 (depth) and plane-1 (stencil) states so `READ_ONLY_DEPTH` with
 /// writable stencil transitions each plane accurately.
-fn depth_plane_states(
+pub(crate) fn depth_plane_states(
     texture: &ID3D12Resource,
     desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
 ) -> (u32, Option<u32>) {
