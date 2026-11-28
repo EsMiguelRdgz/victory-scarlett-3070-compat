@@ -11,6 +11,7 @@
 #   - a Windows TDR event (System log, source Display, event 4101) or an
 #     nvlddmkm error since the run started;
 #   - GPU temperature at or above -StopTemperatureC (nvidia-smi);
+#   - the records drive below -MinFreeRunGiB free (and -MinFreeStartGiB to start);
 #   - any outcome other than the expected one: P1_STOP, a failed test, a
 #     missing P1_BEGIN_OK / P1_END_OK, or an unexpected VICTORY_UNAVAILABLE.
 # The worker's own in-process gate and watchdog (crate::host::p1_probe) add
@@ -47,6 +48,9 @@ param(
     [ValidateRange(1, 3)][int]$TimingProcesses = 3,
     [ValidateRange(40, 90)][int]$StopTemperatureC = 85,
     [ValidateRange(1, 50)][int]$MaxStartUtilization = 20,
+    # Free space on the records drive: needed to start, and kept during the run.
+    [ValidateRange(10, 1000)][int]$MinFreeStartGiB = 10,
+    [ValidateRange(2, 100)][int]$MinFreeRunGiB = 2,
     [string]$OutDir = ''
 )
 
@@ -99,6 +103,7 @@ if ($digest -ne $WorkerSha256.ToUpperInvariant()) {
 $mode = if ($Physical) { 'physical' } else { 'selftest-warp' }
 if (-not $OutDir) { $OutDir = Join-Path $root ("target/p1-runs/" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-$mode") }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
+$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 $supLog = Join-Path $OutDir 'supervisor.log'
 function Say([string]$text) {
     $line = (Get-Date).ToUniversalTime().ToString('o') + ' ' + $text
@@ -133,7 +138,10 @@ function Driver-Events {
     $e
 }
 
+function Free-GiB { [math]::Round((Get-PSDrive -Name (Split-Path -Qualifier $OutDir).TrimEnd(':')).Free / 1GB, 1) }
+
 # ---- Preflight of this run ----
+if ((Free-GiB) -lt $MinFreeStartGiB) { throw "Only $(Free-GiB) GiB free on the records drive (need $MinFreeStartGiB GiB)" }
 try { Get-WinEvent -LogName System -MaxEvents 1 -ErrorAction Stop | Out-Null } catch { throw "System event log not readable: $($_.Exception.Message)" }
 $g0 = Gpu-Sample
 if ($Physical) {
@@ -248,6 +256,7 @@ foreach ($c in $plan) {
                 $stopTemp = if ($c.stopTemp) { $c.stopTemp } else { $StopTemperatureC }
                 if (-not $gs -and $Physical) { $killed = 'GPU telemetry (nvidia-smi) unavailable' }
                 elseif ($gs -and $gs.temp -ge $stopTemp) { $killed = "GPU temperature $($gs.temp) C (stop at $stopTemp C)" }
+                if ((Free-GiB) -lt $MinFreeRunGiB) { $killed = "records drive below $MinFreeRunGiB GiB free" }
                 $ev = @(Driver-Events)
                 if ($ev.Count -gt 0) { $killed = "driver event: $($ev[0].ProviderName) $($ev[0].Id) at $($ev[0].TimeCreated)" }
             }
