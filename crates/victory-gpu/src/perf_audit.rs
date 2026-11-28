@@ -728,8 +728,8 @@ fn perf_audit_c_recording_lifetime() {
 /// Phase 3 (Non-ignored numerical WARP regression): Verifies that a real
 /// `cs_5_1` compute shader reading a shader-visible `HostHeap` SRV observes
 /// exact old and new descriptor contents (`0xCAFE_0001` then `0xBEEF_0002`)
-/// across execution boundaries while 2 concurrent producers hammer an
-/// unrelated heap, under a 30s child watchdog.
+/// across deferred publication and replay while 2 concurrent producers write the
+/// same view heap, under a 30s child watchdog.
 #[test]
 fn shader_descriptor_boundary_numerical_readback() {
     if std::env::var_os("SCARLETT_NUMERICAL_CHILD").is_none() {
@@ -737,6 +737,9 @@ fn shader_descriptor_boundary_numerical_readback() {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([&name, "--exact", "--nocapture", "--test-threads=1"])
             .env("SCARLETT_NUMERICAL_CHILD", "1")
+            .env("SCARLETT_REPLAY_FIXTURE", "1")
+            .env("VICTORY_LATE_WAIT", "1")
+            .env("VICTORY_RELAY", "0")
             .env("VICTORY_D3D12_WARP", "1")
             .spawn()
             .expect("spawn numerical shader child");
@@ -763,9 +766,9 @@ fn shader_descriptor_boundary_numerical_readback() {
     };
     let (root, pso) = build_descriptor_read_pso(&host.device);
     let heap_a_obj = crate::descriptor::test_shader_visible_heap(false, 64);
-    let heap_b_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+    let sampler_obj = crate::descriptor::test_shader_visible_heap(true, 8);
     let host_heap_a = crate::descriptor::heap(heap_a_obj).host().expect("heap A");
-    let host_heap_b = crate::descriptor::heap(heap_b_obj).host().expect("heap B");
+    let sampler_heap = crate::descriptor::heap(sampler_obj).host().unwrap();
     let srv_slot_a = host_heap_a.dynamic(1).expect("srv slot A");
     let (buf_a, ptr_a) = host.upload_buffer(256).expect("buf A");
     let (buf_b, ptr_b) = host.upload_buffer(256).expect("buf B");
@@ -805,10 +808,14 @@ fn shader_descriptor_boundary_numerical_readback() {
     };
     let readback = host.read_back_buffer(256).expect("readback");
     let uav_gpu = unsafe { uav_buf.GetGPUVirtualAddress() };
-    let list = host.new_list().expect("list");
+    let allocator = crate::list::test_create_allocator();
+    let guest = crate::list::test_create_list(allocator);
+    let list = crate::list::host_list(guest).unwrap();
+    crate::list::test_track_list_dynamic(guest, crate::descriptor::heap(heap_a_obj).id(), srv_slot_a, 1);
     list.note_descriptor_gate(host_heap_a.gate());
+    list.note_descriptor_gate(sampler_heap.gate());
     unsafe {
-        list.list.SetDescriptorHeaps(&[Some(host_heap_a.heap.clone())]);
+        list.list.SetDescriptorHeaps(&[Some(host_heap_a.heap.clone()), Some(sampler_heap.heap.clone())]);
         list.list.SetComputeRootSignature(&root);
         list.list.SetPipelineState(&pso);
         list.list
@@ -843,7 +850,7 @@ fn shader_descriptor_boundary_numerical_readback() {
         };
         list.list.ResourceBarrier(&[to_uav]);
     }
-    list.close();
+    crate::list::test_close(guest);
     let read_u32 = || -> u32 {
         let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         unsafe {
@@ -854,29 +861,85 @@ fn shader_descriptor_boundary_numerical_readback() {
         }
     };
 
+    // Queue a production listed SRV batch while the destination heap is still
+    // unsubmitted. Refresh the synthetic guest buffer through the normal path.
+    let guest_buffer = crate::resource::test_buffer(256);
+    let (memory, len) = crate::resource::buffer_bytes(guest_buffer).unwrap();
+    unsafe { memory.cast::<u32>().write(0x1234_abcd) };
+    let refresh = host.new_list().unwrap();
+    let shadow = crate::shadow::find(memory as u64, len).unwrap();
+    shadow.refresh(&refresh, memory as u64, len);
+    refresh.close();
+    host.execute(&[&refresh]);
+    let mut record = [0u64; 4];
+    let handle = record.as_mut_ptr() as u64;
+    crate::descriptor::create_srv(std::ptr::null(), guest_buffer,
+        &[39, 1, 5768, 0, 0, 0, 4, 0, 1, 0], handle);
+    let words = crate::descriptor::record_at(handle).unwrap();
+    let mut batch = crate::descriptor::host::CopyBatch::default();
+    host_heap_a.make_listed_batched(list.recording_id(), words, srv_slot_a, &mut batch).unwrap();
+    let other = crate::resource::test_buffer(256);
+    crate::descriptor::create_srv(std::ptr::null(), other,
+        &[39, 1, 5768, 0, 0, 0, 4, 0, 1, 0], handle);
+    let temporary = host_heap_a.dynamic(1).unwrap();
+    host_heap_a.make_listed(list.recording_id() + 1, crate::descriptor::record_at(handle).unwrap(), temporary).unwrap();
+    host_heap_a.raw_at(srv_slot_a, &buf_a, 0, 16);
+
+    // The independently signalled queue wait is bounded even if an assertion
+    // fails. The publisher must encounter the actual direct fence before the
+    // shader reading the previous descriptor is allowed to run.
+    let pause = host.pause_warp_queue_for_test();
+    let (notify, waiting) = std::sync::mpsc::channel();
+    let release = std::thread::spawn(move || {
+        let observed = waiting.recv_timeout(Duration::from_secs(5));
+        unsafe { pause.Signal(1).unwrap() };
+        observed.expect("batch flush must wait on the pending shader")
+    });
+    std::thread::scope(|scope| {
+        let publisher = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while host_heap_a.gate().published_fence() == 0 {
+                assert!(Instant::now() < deadline, "no pending descriptor fence");
+                std::thread::yield_now();
+            }
+            crate::host::OBSERVE_DESCRIPTOR_WAIT.set(Some(notify));
+            crate::descriptor::host::flush_copies(host_heap_a, &mut batch);
+        });
+        host.execute(&[list]);
+        publisher.join().unwrap();
+    });
+    assert!(release.join().unwrap() > 0);
+    assert_eq!(read_u32(), 0xCAFE_0001);
+    host.execute(&[list]);
+    assert_eq!(read_u32(), 0x1234_abcd);
     let stop = Arc::new(AtomicBool::new(false));
-    let heap_b_addr = heap_b_obj as usize;
-    let slot_b1 = host_heap_b.dynamic(1).unwrap();
-    let slot_b2 = host_heap_b.dynamic(1).unwrap();
+    let heap_b_addr = heap_a_obj as usize;
+    let slot_b1 = host_heap_a.dynamic(1).unwrap();
+    let slot_b2 = host_heap_a.dynamic(1).unwrap();
+    let ready = Arc::new(Barrier::new(3));
     let mut producers = Vec::new();
     for s in [slot_b1, slot_b2] {
         let stop = Arc::clone(&stop);
+        let ready = ready.clone();
         producers.push(std::thread::spawn(move || {
             let h = crate::descriptor::heap(heap_b_addr as This).host().unwrap();
+            h.null_raw_at(s);
+            ready.wait();
             while !stop.load(Ordering::Relaxed) {
                 h.null_raw_at(s);
             }
         }));
     }
 
-    for i in 0..10usize {
+    ready.wait();
+    for i in 0..32usize {
         let (buf, want) = if i % 2 == 0 {
             (&buf_a, 0xCAFE_0001u32)
         } else {
             (&buf_b, 0xBEEF_0002u32)
         };
         host_heap_a.raw_at(srv_slot_a, buf, 0, 16);
-        host.execute(&[&list]);
+        host.execute(&[list]);
         assert_eq!(read_u32(), want, "numerical mismatch on boundary {i}");
     }
 
@@ -884,9 +947,34 @@ fn shader_descriptor_boundary_numerical_readback() {
     for p in producers {
         p.join().unwrap();
     }
-    host_heap_b.release(slot_b1, 1);
-    host_heap_b.release(slot_b2, 1);
-    host_heap_a.release(srv_slot_a, 1);
+    host_heap_a.raw_at(srv_slot_a, &buf_a, 0, 16);
+    let before_reset = host_heap_a.dynamic_free();
+    let pause = host.pause_warp_queue_for_test();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let safety = std::thread::spawn(move || {
+        let result = paused.recv_timeout(Duration::from_secs(5));
+        unsafe { pause.Signal(1).unwrap() };
+        result.expect("reset must finish before WARP resumes");
+    });
+    let (detached, order) = crate::list::detach(&[guest]);
+    host.execute_late(detached, order);
+    let point = host_heap_a.gate().published_fence();
+    assert!(point > crate::host::completed_direct_fence());
+    assert_eq!(sampler_heap.gate().published_fence(), point);
+    assert_eq!(crate::list::test_reset(guest, allocator), S_OK);
+    assert_eq!(host_heap_a.dynamic_free(), before_reset);
+    resume.send(()).unwrap();
+    safety.join().unwrap();
+    crate::host::settle_for_fence();
+    assert_eq!(read_u32(), 0xCAFE_0001);
+    release_com(guest);
+    release_com(allocator);
+    host_heap_a.release(temporary, 1);
+    host_heap_a.release(slot_b1, 1);
+    host_heap_a.release(slot_b2, 1);
+
     release_com(heap_a_obj);
-    release_com(heap_b_obj);
+    release_com(sampler_obj);
+    release_com(guest_buffer);
+    release_com(other);
 }
