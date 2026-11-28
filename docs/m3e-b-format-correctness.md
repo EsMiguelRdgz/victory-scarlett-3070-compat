@@ -122,7 +122,7 @@ Executed serially on D3D12 WARP via `tools/test-synthetic.ps1` (`--test-threads=
 Additional gates:
 - `cargo +1.98.1 run --locked -p xtask -- policy`: **PASS** (`407 files ok` at M3E-B source `f7fc0171`; `408 files ok` at original report head `4292d3b3` and M3E-B-R `290b9580`)
 - `git diff --check 63d718cd..HEAD`: **PASS** (0 whitespace/conflict issues)
-- `rustfmt --check crates/victory-gpu/src/descriptor/m3eb_tests.rs`: **PASS** (formatting applied only to newly introduced code)
+- `rustfmt --check crates/victory-gpu/src/descriptor/m3eb_tests.rs`: **PASS** (formatting applied only to newly introduced code; two pre-existing formatting discrepancies remain in untouched lines)
 
 ## 8. Remaining Limitations (R4) & Technical Debt
 
