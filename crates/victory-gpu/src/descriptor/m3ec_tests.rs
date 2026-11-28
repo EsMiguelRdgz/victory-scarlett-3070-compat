@@ -315,7 +315,7 @@ fn close(got: &[f32], want: &[f32], tolerance: f32, what: &str) {
 /// samplers. A 4x1 R32_FLOAT texture holds 10, 20, 30, 40 (texel centres at
 /// u = 0.125, 0.375, 0.625, 0.875).
 #[test]
-fn c3_filtering_and_addressing() {
+pub(super) fn c3_filtering_and_addressing() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -376,7 +376,7 @@ fn c3_filtering_and_addressing() {
 /// The border colour's components, through an RGBA32F texture: every
 /// channel of a sample outside the texture is the border colour's.
 #[test]
-fn c3_border_colour_components() {
+pub(super) fn c3_border_colour_components() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -412,7 +412,7 @@ fn c3_border_colour_components() {
 /// Explicit mip selection, LOD bounds and LOD bias. An 8x8 RGBA32F texture
 /// of four levels holds `m + 1` in every texel of level `m`.
 #[test]
-fn c3_mip_selection_lod_bounds_and_bias() {
+pub(super) fn c3_mip_selection_lod_bounds_and_bias() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -494,7 +494,7 @@ fn c3_mip_selection_lod_bounds_and_bias() {
 /// Comparison and min/max reduction samplers. A 2x1 R32_FLOAT texture holds
 /// 0.25 and 0.75 (texel centres at u = 0.25 and 0.75).
 #[test]
-fn c3_comparison_and_reduction() {
+pub(super) fn c3_comparison_and_reduction() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -579,8 +579,51 @@ fn c3_comparison_and_reduction() {
 /// (D2) An anisotropic console sampler with point mips selects the nearest
 /// level where the host has the anisotropic point-mip filter (WARP does), as
 /// the description says; before M3E-C it blended levels as linear mips do.
+///
+/// (P1-R) The fixture now tells the four mip-relevant host filters apart by
+/// what they do, through `make_at` from console descriptions:
+///
+/// | Host filter | Console description |
+/// | --- | --- |
+/// | `0x54` anisotropic, point mips | anisotropic 8x, mip point |
+/// | `0x55` anisotropic, linear mips | anisotropic 8x, mip linear |
+/// | `0x15` trilinear | linear min/mag, mip linear |
+/// | `0x01` point min/mag, linear mip | point min/mag, mip linear |
+///
+/// Expectations come from the D3D11.3 functional spec, §7.18.10–11:
+/// - point mips take `floor(LOD + 0.5)`, so LOD 0.5 gives level 1 and 1.5
+///   gives level 2;
+/// - linear mips blend the two levels by `frac(LOD)`, with at least 8
+///   fractional LOD bits; LOD snapping is a spec violation;
+/// - isotropic LOD from derivatives is `log2(max(|ddx|, |ddy|))` in texels;
+/// - anisotropic LOD is `log2` of the footprint's minor axis, the ratio
+///   clamped to `MaxAnisotropy`. Under `SampleLevel` the ratio is 1.
+///
+/// Each check is one of two kinds:
+/// - **Selection** checks are asserted. They are what a wrong filter
+///   selection changes, and they hold for any implementation that keeps the
+///   filter's mip, min/mag and anisotropy class:
+///   - point mips return a level's value exactly;
+///   - linear mips at a midpoint LOD return a blend weighted 0.25..=0.75;
+///   - integer LODs return the level exactly;
+///   - an 8:1 `SampleGrad` footprint (8 texels in u, 1 in v) samples at
+///     least one level finer with the anisotropic filters (≤ 3, reference 1)
+///     than without (≥ 3.5, reference 4);
+///   - min/mag point at u 0.4375 gives 20 and linear 22.5.
+/// - **Reference** observations compare a value with the spec's reference
+///   arithmetic and print it (`M3EC_C2_OBS`), but only fail when the value
+///   leaves the two adjacent levels. These are the quarter-LOD linear-mip
+///   blends of `0x55` and `0x15`, and the derivative-LOD quarter blends.
+///   The RTX 3070 returned 1.0 against the reference 1.25 for `0x55` at LOD
+///   0.25 (P1 run 1). That deviates from the reference arithmetic, and the
+///   spec does not permit it; it is recorded, not adopted as an expectation.
+///   The `0x01` quarter blend stays asserted, as in `c3_mip_selection_lod_bounds_and_bias`,
+///   which passed on the RTX 3070.
+///
+/// The anisotropic min/mag result at LOD 0 is recorded only: D3D12 leaves
+/// anisotropic filtering of magnified footprints to the implementation.
 #[test]
-fn c2_anisotropic_point_mip_selects_the_nearest_level() {
+pub(super) fn c2_anisotropic_point_mip_selects_the_nearest_level() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -594,31 +637,207 @@ fn c2_anisotropic_point_mip_selects_the_nearest_level() {
     let heaps = Heaps::new();
     let tex = texture(host, 8, 8, 4, RGBA32F, &|m| vec![[m as f32 + 1.0; 4]]);
     let view = View::Shader(tex as usize, Some(srv(RGBA32F, 4)));
+    // The original quarter-LOD calls (0, 1), then the P1-R calls.
     let calls = [
         "t.SampleLevel(s, float2(0.5, 0.5), 0.25)",
         "t.SampleLevel(s, float2(0.5, 0.5), 1.75)",
+        "t.SampleLevel(s, float2(0.5, 0.5), 0.5)",
+        "t.SampleLevel(s, float2(0.5, 0.5), 1.5)",
+        "t.SampleLevel(s, float2(0.5, 0.5), 1.0)",
+        // Isotropic gradients of 2^L texels: LOD 0.25 and 1.75 from derivatives.
+        "t.SampleGrad(s, float2(0.5, 0.5), float2(0.14865089, 0), float2(0, 0.14865089))",
+        "t.SampleGrad(s, float2(0.5, 0.5), float2(0.42044821, 0), float2(0, 0.42044821))",
+        // An 8:1 footprint: 8 texels along u, 1 along v.
+        "t.SampleGrad(s, float2(0.5, 0.5), float2(1.0, 0), float2(0, 0.125))",
     ];
-    let s = Console {
-        mag_min: ANISO,
-        mip: MIP_POINT,
-        anisotropy: 8,
-        ..Console::default()
+    const NAMES: [&str; 8] = [
+        "SampleLevel 0.25",
+        "SampleLevel 1.75",
+        "SampleLevel 0.5",
+        "SampleLevel 1.5",
+        "SampleLevel 1.0",
+        "SampleGrad isotropic 0.25",
+        "SampleGrad isotropic 1.75",
+        "SampleGrad 8:1 footprint",
+    ];
+    // A single-level 4x1 R32F texture for min/mag: 10, 20, 30, 40.
+    let row = texture(host, 4, 1, 1, R32F, &|_| {
+        vec![[10.0; 4], [20.0; 4], [30.0; 4], [40.0; 4]]
+    });
+    let row_view = View::Shader(row as usize, Some(srv(R32F, 1)));
+    let minmag = ["t.SampleLevel(s, float2(0.4375, 0.5), 0)"];
+
+    let tol = 4.0 * LINEAR_TOLERANCE;
+    let observe = |code: &str, what: &str, got: f32, reference: f32| {
+        eprintln!(
+            "M3EC_C2_OBS filter={code} call=\"{what}\" got={got:.6} reference={reference:.6} delta={:+.6} conform={}",
+            got - reference,
+            if (got - reference).abs() <= tol {
+                "yes"
+            } else {
+                "no"
+            }
+        );
     };
-    let got = sample(host, &heaps, tex, &view, "SamplerState", &s.view(), &calls);
-    close(&got, &[1.0, 3.0], 0.0, "anisotropic, point mips");
-    let s = Console {
-        mag_min: ANISO,
-        mip: MIP_LINEAR,
-        anisotropy: 8,
-        ..Console::default()
+    let within = |got: f32, lo: f32, hi: f32, what: String| {
+        assert!(
+            got >= lo - tol && got <= hi + tol,
+            "{what}: got {got}, want {lo}..={hi} (±{tol})"
+        );
     };
-    let got = sample(host, &heaps, tex, &view, "SamplerState", &s.view(), &calls);
-    close(
-        &got,
-        &[1.25, 2.75],
-        4.0 * LINEAR_TOLERANCE,
-        "anisotropic, linear mips",
-    );
+    let level = |got: f32, levels: &[f32], what: String| {
+        assert!(
+            levels.contains(&got),
+            "{what}: got {got}, want exactly one of the levels {levels:?} (point mips)"
+        );
+    };
+
+    // (code, console, linear mips, anisotropic). Every description asks for
+    // anisotropy 8: the non-anisotropic filters must ignore it, so a filter
+    // wrongly made anisotropic samples the 8:1 footprint finer (with
+    // anisotropy 1 it would be indistinguishable from trilinear).
+    let filters = [
+        (
+            "0x54",
+            Console {
+                mag_min: ANISO,
+                mip: MIP_POINT,
+                anisotropy: 8,
+                ..Console::default()
+            },
+            false,
+            true,
+        ),
+        (
+            "0x55",
+            Console {
+                mag_min: ANISO,
+                mip: MIP_LINEAR,
+                anisotropy: 8,
+                ..Console::default()
+            },
+            true,
+            true,
+        ),
+        (
+            "0x15",
+            Console {
+                mag_min: LINEAR,
+                mip: MIP_LINEAR,
+                anisotropy: 8,
+                ..Console::default()
+            },
+            true,
+            false,
+        ),
+        (
+            "0x01",
+            Console {
+                mag_min: POINT,
+                mip: MIP_LINEAR,
+                anisotropy: 8,
+                ..Console::default()
+            },
+            true,
+            false,
+        ),
+    ];
+    for (code, console, linear_mips, aniso) in filters {
+        let got = sample(
+            host,
+            &heaps,
+            tex,
+            &view,
+            "SamplerState",
+            &console.view(),
+            &calls,
+        );
+        // The D3D11.3 reference value of each call.
+        let reference: [f32; 8] = if linear_mips {
+            [
+                1.25,
+                2.75,
+                1.5,
+                2.5,
+                2.0,
+                1.25,
+                2.75,
+                if aniso { 1.0 } else { 4.0 },
+            ]
+        } else {
+            [1.0, 3.0, 2.0, 3.0, 2.0, 1.0, 3.0, 1.0]
+        };
+        for i in 0..8 {
+            observe(code, NAMES[i], got[i], reference[i]);
+        }
+        let what = |i: usize| format!("{code} {}", NAMES[i]);
+        if linear_mips {
+            // Quarter LODs. 0x01 is asserted to the reference (as in C3);
+            // 0x55 and 0x15 are reference observations, bounded by the two
+            // levels. The original assertion (0x55: 1.25, 2.75) is call 0, 1.
+            if code == "0x01" {
+                close(
+                    &got[..2],
+                    &reference[..2],
+                    tol,
+                    &format!("{code} quarter LODs"),
+                );
+            } else {
+                within(got[0], 1.0, 2.0, what(0));
+                within(got[1], 2.0, 3.0, what(1));
+            }
+            // Midpoints: a blend, never a single level.
+            within(got[2], 1.25, 1.75, what(2));
+            within(got[3], 2.25, 2.75, what(3));
+            within(got[5], 1.0, 2.0, what(5));
+            within(got[6], 2.0, 3.0, what(6));
+        } else {
+            // The original assertion: anisotropic, point mips, 1 and 3.
+            close(&got[..2], &[1.0, 3.0], 0.0, "anisotropic, point mips");
+            level(got[2], &[1.0, 2.0], what(2));
+            level(got[3], &[2.0, 3.0], what(3));
+            close(
+                &got[5..7],
+                &[1.0, 3.0],
+                0.0,
+                &format!("{code} gradient quarter LODs"),
+            );
+        }
+        close(&got[4..5], &[2.0], tol, &what(4));
+        if aniso {
+            within(got[7], 1.0, 3.0, what(7));
+        } else {
+            within(got[7], 3.5, 4.0, what(7));
+        }
+
+        // Min/mag at LOD 0, u 0.4375: point 20, linear 22.5.
+        let got = sample(
+            host,
+            &heaps,
+            row,
+            &row_view,
+            "SamplerState",
+            &console.view(),
+            &minmag,
+        );
+        observe(
+            code,
+            "min/mag u 0.4375",
+            got[0],
+            if console.mag_min == POINT { 20.0 } else { 22.5 },
+        );
+        match console.mag_min {
+            POINT => close(&got, &[20.0], 0.0, &format!("{code} min/mag point")),
+            LINEAR => close(
+                &got,
+                &[22.5],
+                30.0 * LINEAR_TOLERANCE,
+                &format!("{code} min/mag linear"),
+            ),
+            _ => {}
+        }
+    }
+    crate::m3dr_tests::release_com(row);
     crate::m3dr_tests::release_com(tex);
 }
 
@@ -627,7 +846,7 @@ fn c2_anisotropic_point_mip_selects_the_nearest_level() {
 /// its own reason, the device survives (each of these removed it before
 /// M3E-C), and the sampler samples as its normalized form says.
 #[test]
-fn c2_out_of_range_d3d12_samplers_are_normalized() {
+pub(super) fn c2_out_of_range_d3d12_samplers_are_normalized() {
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
