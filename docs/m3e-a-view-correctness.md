@@ -129,7 +129,24 @@ The raw JSONL files stayed local (`target/m3ea-bench`, not committed). SHA-256:
 
 ## 7. Validation
 
-@@VALIDATION@@
+Source `93f6f300c091b6366b99fe1c2f85697dacfa1973`, Rust 1.98.1, WARP, serial wrappers (`--test-threads=1`, inherited `VICTORY_*`/`RUST_TEST_*` cleared), each suite under an independent 90-minute `timeout` watchdog. Counts are from each run's `report.json`. A test that printed `VICTORY_UNAVAILABLE` counts as unavailable, not passed. *Unique* is the number of distinct `binary::test` names.
+
+| Suite | Unique | Entered | Executed | Passed | Failed | Ignored | Unavailable | Cargo exit / complete |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Default (`tools/test-synthetic.ps1 -TargetDir target/m3ea`) | 1,206 | 1,148 | 1,116 | 1,116 | 0 | 58 | 32 | 0 / true |
+| All features (`-Diagnostics`) | 1,266 | 1,207 | 1,175 | 1,175 | 0 | 59 | 32 | 0 / true |
+
+Against the integrated baseline (1,106 / 1,165 passed), both suites gained exactly this package's 10 tests: 4 in `descriptor::views::tests` and 6 in `descriptor::host::m3ea_tests`. Ignored and unavailable are unchanged; the benchmark is not compiled into the crate. The 32 unavailable cases are the same set as at M3D (20 SM 6.6 hardware device, 4 physical GPU, 4 console or PC compiler, 2 Debug Layer / InfoQueue, 1 wave size, 1 RDNA card).
+
+| Check | Result |
+| --- | --- |
+| Asset policy (`xtask policy`, whole tree) | `asset policy: 405 files ok` |
+| `git diff --check 6303eff..HEAD` | clean |
+| Rustfmt (new files) | applied |
+| Clippy (`-p victory-gpu --lib --tests`) | 124 findings, the same count as the baseline `6303eff`, none in the new files |
+| Pre-commit policy hook on each commit | ok |
+
+The local reports are `target/m1b-reports/6ef78c44-ada8-4806-92a7-f7ec4f958d7a` (default) and `target/m1b-reports/70377036-5fed-4103-89b0-ad8d9594dd35` (all features); they were not committed.
 
 ## 8. Limitations and technical debt
 

@@ -1,5 +1,7 @@
 # M3E-A checkpoint (hand-over)
 
+> **Closed.** The validation finished in the original session: default 1,116 passed and all features 1,175 passed, 0 failed, 58 / 59 ignored, 32 unavailable. The report (`docs/m3e-a-view-correctness.md`, §7) is complete and committed. Nothing is left to resume; the record below is kept as written.
+
 This file was written to preserve progress before a usage limit. Resume from here. **Do not merge.**
 
 ## Where the work is
