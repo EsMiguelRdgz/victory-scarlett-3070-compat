@@ -124,26 +124,51 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
-        return turned_down();
+    match copy.ahead.compare_exchange(
+        NONE,
+        PENDING,
+        std::sync::atomic::Ordering::AcqRel,
+        Acquire,
+    ) {
+        Ok(_) => {}
+        Err(PENDING) => {
+            // M3D-V Finding 3: a competing producer just established PENDING
+            // between our initial load and the CAS; join its registration
+            // instead of falling back to a racing direct-list upload.
+            return registered(&copy).map(Taken::Known).or_else(turned_down);
+        }
+        Err(_) => return turned_down(),
     }
+    struct ClaimGuard<'a> {
+        copy: &'a HostTexture,
+        armed: bool,
+    }
+    impl Drop for ClaimGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                {
+                    let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+                    self.copy.ahead.store(LISTED, Release);
+                }
+                LANDED.notify_all();
+            }
+        }
+    }
+    let mut guard = ClaimGuard { copy: &copy, armed: true };
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
-        {
-            // (Under the lock waiters look under: none misses the change.)
-            let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-            copy.ahead.store(LISTED, Release);
-        }
-        LANDED.notify_all();
+        drop(guard);
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
+    guard.armed = false;
+    drop(guard);
     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
@@ -155,10 +180,18 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     Some(Taken::New(job))
 }
 
-/// (M3D-R P4) The job of a `PENDING` copy, waiting while its claim is still
-/// making the staging; `None` once the copy is no longer `PENDING` (the claim
-/// was given up, the upload was reverted, or it has landed).
+/// Terminal deadline for waiting on a claiming thread to register its `PENDING`
+/// job in `ON_THEIR_WAY` (matches `sync_on_queue`'s 2-second bound).
+const REGISTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// (M3D-R P4 / M3D-V Finding 3) The job of a `PENDING` copy, waiting up to
+/// [`REGISTER_TIMEOUT`] while its claim is still making the staging; `None`
+/// once the copy is no longer `PENDING` or if registration times out.
 fn registered(copy: &HostTexture) -> Option<Arc<Job>> {
+    registered_with_timeout(copy, REGISTER_TIMEOUT)
+}
+
+fn registered_with_timeout(copy: &HostTexture, timeout: std::time::Duration) -> Option<Arc<Job>> {
     let started = std::time::Instant::now();
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -168,11 +201,22 @@ fn registered(copy: &HostTexture) -> Option<Arc<Job>> {
         if copy.ahead.load(Acquire) != PENDING {
             return None;
         }
-        if started.elapsed() >= std::time::Duration::from_secs(1) {
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            tracing::error!(
+                serial = copy.serial,
+                timeout_ms = timeout.as_millis() as u64,
+                "ahead upload registration timed out while PENDING; returning None"
+            );
+            return None;
+        }
+        if elapsed >= std::time::Duration::from_secs(1) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(serial = copy.serial, "an upload ahead took over a second to be made"));
         }
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
+        let remaining = timeout.saturating_sub(elapsed);
+        let step = remaining.min(std::time::Duration::from_millis(5));
+        way = LANDED.wait_timeout(way, step).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -833,5 +877,100 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the failed Signal did not end in the terminal failure");
+    }
+
+    /// M3D-V Finding 3a: `registered_with_timeout` returns `None` within its
+    /// bounded deadline when a `PENDING` claim never registers a job, instead
+    /// of spinning indefinitely.
+    #[test]
+    fn m3dv_3a_registered_times_out_boundedly_when_pending_never_registers() {
+        let Some(_host) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let tex = crate::resource::test_texture_2d(4, 4, 1, 1, 28, 0);
+        let copy = crate::resource::host_copy(tex).expect("WARP host texture");
+        copy.ahead.store(PENDING, Release);
+        let started = std::time::Instant::now();
+        let got = registered_with_timeout(&copy, std::time::Duration::from_millis(60));
+        let elapsed = started.elapsed();
+        copy.ahead.store(NONE, Release);
+        assert!(got.is_none(), "unregistered PENDING claim must time out to None");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(50)
+                && elapsed < std::time::Duration::from_millis(1000),
+            "bounded timeout expected ~60ms, got {elapsed:?}"
+        );
+    }
+
+    /// M3D-V Finding 3b: a competing producer whose `compare_exchange(NONE, PENDING)`
+    /// fails with `Err(PENDING)` joins the winner's registration via `registered`
+    /// once the winner inserts its job into `ON_THEIR_WAY` and notifies `LANDED`.
+    #[test]
+    fn m3dv_3b_competing_claim_cas_loser_joins_pending_job() {
+        let Some(_host) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let Some((texture, copy)) = fresh_placed(64, 5, 0x7e) else {
+            eprintln!("VICTORY_UNAVAILABLE: placed host copies are not fresh here");
+            return;
+        };
+        // Winner establishes PENDING before building staging / registering.
+        assert_eq!(
+            copy.ahead.compare_exchange(NONE, PENDING, std::sync::atomic::Ordering::AcqRel, Acquire),
+            Ok(NONE)
+        );
+        let staging = super::super::staging(texture, &copy, 0).expect("staging");
+        let winner_job = Arc::new(Job {
+            staging,
+            copy: copy.clone(),
+            asked: std::time::Instant::now(),
+            then: Mutex::new(Some(Vec::new())),
+        });
+
+        // Competing producer hits CAS Err(PENDING) and waits in `registered_with_timeout`.
+        let loser_copy = copy.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loser = std::thread::spawn(move || {
+            let cas = loser_copy.ahead.compare_exchange(
+                NONE,
+                PENDING,
+                std::sync::atomic::Ordering::AcqRel,
+                Acquire,
+            );
+            assert_eq!(cas, Err(PENDING));
+            let joined = registered_with_timeout(&loser_copy, std::time::Duration::from_secs(2));
+            tx.send(joined).unwrap();
+        });
+
+        // Before registration, the loser must still be waiting (not returned None early).
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(60)).is_err(),
+            "competing claim returned before winner registered"
+        );
+
+        // Winner registers in `ON_THEIR_WAY` and notifies `LANDED`.
+        {
+            let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+            way.push((winner_job.copy.serial, winner_job.clone()));
+            IN_FLIGHT.store(way.len(), Release);
+        }
+        LANDED.notify_all();
+
+        let joined = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("loser did not wake on registration")
+            .expect("loser must receive winner's Arc<Job>");
+        assert!(Arc::ptr_eq(&joined, &winner_job));
+        loser.join().unwrap();
+
+        // Clean up the synthetic registration without submitting.
+        {
+            let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+            way.retain(|(s, _)| *s != winner_job.copy.serial);
+            IN_FLIGHT.store(way.len(), Release);
+        }
+        copy.ahead.store(NONE, Release);
     }
 }

@@ -3327,26 +3327,26 @@ pub(crate) fn order_behind_relay_fetch(queue: &ID3D12CommandQueue, _order: &std:
     true
 }
 
-/// (M3D-R P3) Sends a relay fetch to `copy_queue` behind the direct-queue
-/// flights it reads (`direct_fence` at `landed`, already completed when
-/// landing calls this) and publishes `(fence, sent)` for later direct-queue
-/// writers. Called holding [`queue_order`]. The fetch is published only once
-/// its `Signal` is on the queue: a failure before that publishes nothing, so
-/// no direct-queue wait can be left on a value that is never signalled.
+/// (M3D-R P3 / M3D-V Finding 1) Sends a relay fetch to `copy_queue` behind
+/// EVERY previously dispatched direct-queue command list (landed flights,
+/// later in-flight submissions, and `card_before` uploads) by signaling
+/// `direct_sync = sent` on `direct_queue` and issuing `copy_queue.Wait(direct_sync, sent)`
+/// under [`queue_order`], before publishing `(fence, sent)` for subsequent
+/// direct-queue writers. Strictly acyclic DAG, zero CPU wait; failure before
+/// `copy_queue.Signal` publishes nothing.
 pub(crate) fn relay_fetch_on_copy_queue(
     _order: &std::sync::MutexGuard<'static, u64>,
+    direct_queue: &ID3D12CommandQueue,
     copy_queue: &ID3D12CommandQueue,
     lists: &[Option<ID3D12CommandList>],
     fence: &ID3D12Fence,
+    direct_sync: &ID3D12Fence,
     sent: u64,
-    direct_fence: &ID3D12Fence,
-    landed: u64,
 ) -> windows::core::Result<()> {
-    // SAFETY: live queue, lists and fences of ours.
+    // SAFETY: live queues, lists and fences of ours.
     unsafe {
-        if landed > 0 && direct_fence.GetCompletedValue() < landed {
-            copy_queue.Wait(direct_fence, landed)?;
-        }
+        direct_queue.Signal(direct_sync, sent)?;
+        copy_queue.Wait(direct_sync, sent)?;
         copy_queue.ExecuteCommandLists(lists);
         copy_queue.Signal(fence, sent)?;
     }
@@ -4340,6 +4340,10 @@ struct RelayFetch {
     /// With [`relay_copy`]: the card's copy queue, which `list` is for.
     queue: Option<ID3D12CommandQueue>,
     fence: ID3D12Fence,
+    /// Dedicated fence signaled on the direct queue under `QUEUE_ORDER` so
+    /// `copy_queue` waits for every previously dispatched direct-queue write
+    /// before reading `shadow.buffer` (M3D-V Finding 1).
+    direct_sync: ID3D12Fence,
     event: HANDLE,
     /// The last value signalled on `fence`.
     sent: u64,
@@ -5619,11 +5623,13 @@ impl Host {
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            let direct_sync: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
                 list,
                 queue,
                 fence,
+                direct_sync,
                 event,
                 sent: 0,
                 buffer: None,
@@ -5766,7 +5772,8 @@ impl Host {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
         };
         f.sent += 1;
-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        let ((allocator, list), fence, direct_sync, event, sent) =
+            (f.list.clone(), f.fence.clone(), f.direct_sync.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
@@ -5789,13 +5796,21 @@ impl Host {
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
-                    // P4-1 / M3D-R P3: behind the landed flights on the copy
-                    // queue, and published for later direct-queue writers under
-                    // the queue order, after its Signal is on the queue.
-                    let landed_fence = plans.iter().map(|p| p.1).max().unwrap_or(0);
+                    // P4-1 / M3D-R P3 / M3D-V Finding 1: order copy-queue fetch
+                    // behind EVERY previously dispatched direct-queue write via
+                    // `direct_sync`, and publish `(fence, sent)` for later
+                    // direct-queue writers under `QUEUE_ORDER`.
                     {
                         let order = queue_order();
-                        relay_fetch_on_copy_queue(&order, queue, &lists, &fence, sent, &self.fence, landed_fence)?;
+                        relay_fetch_on_copy_queue(
+                            &order,
+                            &self.queue,
+                            queue,
+                            &lists,
+                            &fence,
+                            &direct_sync,
+                            sent,
+                        )?;
                     }
                     meanwhile();
                     #[cfg(feature = "diagnostics")]
@@ -6900,6 +6915,16 @@ impl Host {
         let groups = [&lists[..]];
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
+            if i > 0 {
+                // M3D-V Finding 2: re-acquire `QUEUE_ORDER` for every subsequent
+                // group so a relay fetch published between groups is observed
+                // and ordered ahead of this group's `ExecuteCommandLists`.
+                relay_order = relay().then(queue_order);
+                if let Some(order) = relay_order.as_ref() {
+                    order_behind_relay_fetch(&self.queue, order);
+                }
+                crate::pool::pages_ready(&self.queue);
+            }
             *submitted += 1;
             for (index, extra) in &preludes_used {
                 if groups.len() == 1 || *index == i {

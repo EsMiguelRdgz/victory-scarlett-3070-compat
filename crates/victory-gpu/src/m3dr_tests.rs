@@ -398,16 +398,18 @@ fn p3_a_published_relay_fetch_orders_later_direct_writes() {
         let (_allocator, fetch) = f.fetch_list(host);
         // SAFETY: live queue and fence.
         unsafe { f.copy_queue.Wait(&f.gate, round).unwrap() };
+        let direct_sync: ID3D12Fence =
+            unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
         {
             let order = crate::host::queue_order();
             crate::host::relay_fetch_on_copy_queue(
                 &order,
+                host.queue(),
                 &f.copy_queue,
                 &[Some(fetch.cast().unwrap())],
                 &f.relay,
+                &direct_sync,
                 round,
-                &f.direct,
-                0,
             )
             .unwrap();
         }
@@ -488,14 +490,16 @@ fn p3_a_check_racing_a_publication_observes_it() {
             .is_err(),
         "the check ran during the publication"
     );
+    let direct_sync: ID3D12Fence =
+        unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
     crate::host::relay_fetch_on_copy_queue(
         &order,
+        host.queue(),
         &f.copy_queue,
         &[Some(fetch.cast().unwrap())],
         &f.relay,
+        &direct_sync,
         1,
-        &f.direct,
-        0,
     )
     .unwrap();
     drop(order);
@@ -514,4 +518,223 @@ fn p3_a_check_racing_a_publication_observes_it() {
     wait(&f.relay, 1, "the fetch");
     wait(&f.direct, 1, "the direct queue");
     crate::host::relay_fetch_done(1);
+}
+
+/// M3D-V Finding 1 (production path, numerical WARP): a previously dispatched
+/// DIRECT-queue writer that is still incomplete when `relay_fetch_on_copy_queue`
+/// runs MUST finish before the COPY-queue fetch reads the buffer, AND a
+/// subsequent DIRECT-queue writer MUST wait for the COPY-queue fetch — proving
+/// the full acyclic 3-stage DAG `Direct(pre) -> CopyFetch -> Direct(post)` with
+/// zero circular deadlock and zero CPU stall.
+#[test]
+fn m3dv_1_relay_fetch_waits_for_previously_dispatched_direct_write() {
+    if std::env::var_os("M3DV_CHILD_1").is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+            .env("M3DV_CHILD_1", "1")
+            .env("VICTORY_D3D12_WARP", "1")
+            .spawn()
+            .expect("spawn M3D-V child 1");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                if status.code() == Some(77) {
+                    eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+                    return;
+                }
+                assert!(status.success(), "{name} child exited {status}");
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("WATCHDOG TIMEOUT (30s) in {name}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let Some(host) = crate::host::host() else {
+        std::process::exit(77);
+    };
+    let f = CopyFixture::new(host);
+    let direct_gate: ID3D12Fence =
+        unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+    let direct_sync: ID3D12Fence =
+        unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+
+    let initial = 0x1111_0001u32;
+    let pre_write = 0x2222_0002u32;
+    let post_write = 0x3333_0003u32;
+    f.set(host, initial);
+
+    // 1. Dispatch a DIRECT writer (`pre_write`) held behind `direct_gate` so it
+    //    is previously dispatched but STILL INCOMPLETE when the relay fetch runs.
+    let pre_list = f.write_list(host, pre_write);
+    pre_list.close();
+    unsafe {
+        host.queue().Wait(&direct_gate, 1).unwrap();
+        host.queue()
+            .ExecuteCommandLists(&[Some(pre_list.list.cast().unwrap())]);
+    }
+
+    // 2. Submit the COPY-queue relay fetch under `QUEUE_ORDER`.
+    let (_alloc, fetch) = f.fetch_list(host);
+    {
+        let order = crate::host::queue_order();
+        crate::host::relay_fetch_on_copy_queue(
+            &order,
+            host.queue(),
+            &f.copy_queue,
+            &[Some(fetch.cast().unwrap())],
+            &f.relay,
+            &direct_sync,
+            1,
+        )
+        .unwrap();
+    }
+    assert_eq!(crate::host::relay_fetch_pending(), Some(1));
+
+    // 3. Dispatch a subsequent DIRECT writer (`post_write`) ordered behind the
+    //    published relay fetch.
+    let post_list = f.write_list(host, post_write);
+    post_list.close();
+    {
+        let order = crate::host::queue_order();
+        assert!(
+            crate::host::order_behind_relay_fetch(host.queue(), &order),
+            "subsequent DIRECT writer must observe published relay fetch"
+        );
+        unsafe {
+            host.queue()
+                .ExecuteCommandLists(&[Some(post_list.list.cast().unwrap())]);
+            host.queue().Signal(&f.direct, 1).unwrap();
+        }
+    }
+
+    // While `direct_gate` is held, neither `f.relay` nor `f.direct` may complete!
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    unsafe {
+        assert_eq!(
+            f.relay.GetCompletedValue(),
+            0,
+            "COPY-queue fetch must wait for previously dispatched incomplete DIRECT write"
+        );
+        assert_eq!(
+            f.direct.GetCompletedValue(),
+            0,
+            "post-fetch DIRECT write must remain behind the COPY-queue fetch"
+        );
+        // Release `direct_gate`: the full 3-stage DAG must drain cleanly with zero deadlock!
+        direct_gate.Signal(1).unwrap();
+    }
+
+    wait(&f.relay, 1, "relay fetch after pre_write");
+    wait(&f.direct, 1, "post_write after relay fetch");
+    crate::host::relay_fetch_done(1);
+    assert_eq!(
+        f.fetched(),
+        pre_write,
+        "relay fetch must read exact bytes from previously dispatched DIRECT writer (not initial, not post_write)"
+    );
+}
+
+/// M3D-V Finding 2 (production path, numerical WARP): when a multi-group
+/// submission releases `QUEUE_ORDER` after group 0 and a relay fetch publishes
+/// between group 0 and group 1, group 1 re-acquires `QUEUE_ORDER` and orders
+/// its `ExecuteCommandLists` behind the relay fetch.
+#[test]
+fn m3dv_2_multi_group_submission_orders_subsequent_groups_behind_relay_fetch() {
+    if std::env::var_os("M3DV_CHILD_2").is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+            .env("M3DV_CHILD_2", "1")
+            .env("VICTORY_D3D12_WARP", "1")
+            .spawn()
+            .expect("spawn M3D-V child 2");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                if status.code() == Some(77) {
+                    eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+                    return;
+                }
+                assert!(status.success(), "{name} child exited {status}");
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("WATCHDOG TIMEOUT (30s) in {name}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let Some(host) = crate::host::host() else {
+        std::process::exit(77);
+    };
+    let f = CopyFixture::new(host);
+    let direct_sync: ID3D12Fence =
+        unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+    let val_g0 = 0x4444_0004u32;
+    let val_g1 = 0x5555_0005u32;
+
+    // Group 0 runs under `QUEUE_ORDER`, drops `QUEUE_ORDER`, and completes.
+    let g0 = f.write_list(host, val_g0);
+    g0.close();
+    {
+        let order = crate::host::queue_order();
+        assert!(!crate::host::order_behind_relay_fetch(host.queue(), &order));
+        unsafe {
+            host.queue()
+                .ExecuteCommandLists(&[Some(g0.list.cast().unwrap())]);
+            host.queue().Signal(&f.direct, 1).unwrap();
+        }
+    }
+    wait(&f.direct, 1, "group 0");
+
+    // Between group 0 and group 1, a relay fetch publishes (held by `f.gate`).
+    let (_alloc, fetch) = f.fetch_list(host);
+    unsafe { f.copy_queue.Wait(&f.gate, 1).unwrap() };
+    {
+        let order = crate::host::queue_order();
+        crate::host::relay_fetch_on_copy_queue(
+            &order,
+            host.queue(),
+            &f.copy_queue,
+            &[Some(fetch.cast().unwrap())],
+            &f.relay,
+            &direct_sync,
+            1,
+        )
+        .unwrap();
+    }
+
+    // Group 1 re-acquires `QUEUE_ORDER` and MUST observe & wait behind the fetch.
+    let g1 = f.write_list(host, val_g1);
+    g1.close();
+    {
+        let order = crate::host::queue_order();
+        assert!(
+            crate::host::order_behind_relay_fetch(host.queue(), &order),
+            "group 1 must observe relay fetch published between group 0 and group 1"
+        );
+        unsafe {
+            host.queue()
+                .ExecuteCommandLists(&[Some(g1.list.cast().unwrap())]);
+            host.queue().Signal(&f.direct, 2).unwrap();
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(
+        unsafe { f.direct.GetCompletedValue() },
+        1,
+        "group 1 must not execute ahead of the relay fetch published after group 0"
+    );
+    unsafe { f.gate.Signal(1).unwrap() };
+    wait(&f.relay, 1, "inter-group relay fetch");
+    wait(&f.direct, 2, "group 1");
+    crate::host::relay_fetch_done(1);
+    assert_eq!(f.fetched(), val_g0, "inter-group fetch must read group 0 bytes");
 }
