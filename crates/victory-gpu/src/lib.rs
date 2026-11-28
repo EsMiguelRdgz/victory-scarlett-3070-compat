@@ -49,6 +49,8 @@ mod book;
 mod holders; // (fox F) VICTORY_HOLDERS: which buffer of ours lies where in the PC's memory
 #[cfg(all(windows, test))]
 mod fixture;
+#[cfg(all(windows, test))]
+mod perf_audit;
 #[cfg(windows)]
 mod host;
 #[cfg(all(test, windows))]

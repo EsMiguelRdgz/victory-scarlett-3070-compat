@@ -2812,3 +2812,45 @@ pub(crate) mod tests {
         assert_eq!(release(heap), 0);
     }
 }
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_create_allocator() -> This {
+    let mut allocator = std::ptr::null();
+    assert_eq!(
+        create_allocator(std::ptr::null(), 0, &ALLOCATOR_IIDS[0], &mut allocator),
+        S_OK
+    );
+    allocator
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_create_list(allocator: This) -> This {
+    let mut list = std::ptr::null();
+    assert_eq!(
+        create_list(std::ptr::null(), 0, 0, allocator, std::ptr::null(), &LIST_IIDS[1], &mut list),
+        S_OK
+    );
+    list
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_track_list_dynamic(list: This, heap_id: u64, first: u32, n: u32) {
+    // SAFETY: `list` is one of our `List` instances.
+    let state = unsafe { &(*list.cast::<List>()).state };
+    state.lock().unwrap().test_track_dynamic(heap_id, first, n);
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_close(list: This) {
+    assert_eq!(close(list), S_OK);
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_reset(list: This, allocator: This) -> crate::object::HRESULT {
+    reset(list, allocator, std::ptr::null())
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_allocate_upload(list: This, size: u64, alignment: u64) -> *mut u8 {
+    allocate_upload(list, size, alignment)
+}
