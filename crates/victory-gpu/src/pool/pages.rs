@@ -369,7 +369,8 @@ pub(crate) fn room() -> u64 {
 }
 
 /// Makes `queue` wait (on the card) for every mapping asked for so far, if
-/// one is not done yet. For the copy queue of uploads made ahead.
+/// one is not done yet. For the copy queue of uploads made ahead and for
+/// serialized direct-queue submissions under `Host::submitted` (P4-3).
 pub(crate) fn ready_on(queue: &ID3D12CommandQueue) {
     let n = ENQUEUED.load(Ordering::Acquire);
     if n == 0 {
@@ -378,9 +379,19 @@ pub(crate) fn ready_on(queue: &ID3D12CommandQueue) {
     let Some(device) = crate::host::host().map(|h| h.device.clone()) else { return };
     let Some(worker) = worker(&device) else { return };
     // SAFETY: a live fence of ours.
-    if unsafe { worker.fence.GetCompletedValue() } < n {
+    let completed = unsafe { worker.fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        crate::host::fail(format_args!(
+            "texture page mapping fence removed before queue.Wait({n})"
+        ));
+    }
+    if completed < n {
         // SAFETY: as above.
-        let _ = unsafe { queue.Wait(&worker.fence, n) };
+        if let Err(e) = unsafe { queue.Wait(&worker.fence, n) } {
+            crate::host::fail(format_args!(
+                "queue.Wait for texture page mapping fence {n} failed ({e})"
+            ));
+        }
     }
 }
 
@@ -589,8 +600,10 @@ pub(crate) unsafe fn texture(
         match send.send(job) {
             Ok(()) => {
                 ENQUEUED.store(n, Ordering::Release);
-                // SAFETY: a live fence of ours, on the host's queue.
-                let _ = unsafe { host.queue().Wait(&worker.fence, n) };
+                // Direct-queue Wait is issued under `Host::submitted` right
+                // before `ExecuteCommandLists` (`crate::pool::pages_ready`),
+                // guaranteeing strict ordering without racing submissions (P4-3).
+                let _ = host;
                 true
             }
             Err(_) => false,
@@ -712,7 +725,12 @@ fn map_jobs(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, jobs: &std::sync::m
         }
         let signal_began = std::time::Instant::now();
         // SAFETY: a live fence of ours, on our queue.
-        let _ = unsafe { queue.Signal(fence, job.n) };
+        if let Err(e) = unsafe { queue.Signal(fence, job.n) } {
+            crate::host::fail(format_args!(
+                "texture page mapping queue.Signal({}) failed ({e})",
+                job.n
+            ));
+        }
         let signal_us = signal_began.elapsed().as_micros() as u64;
         let calls = job.maps.len().max(1) as u64;
         let pages: u64 = job.maps.iter().map(|m| m.1.iter().map(|r| u64::from(r.1)).sum::<u64>()).sum();

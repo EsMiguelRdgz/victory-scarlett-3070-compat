@@ -80,6 +80,8 @@ pub(crate) enum Taken {
 static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
 /// Those on their way, by host copy ([`HostTexture::serial`]).
 static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
+/// Copy-queue fence points for jobs already submitted to D3D12, by `copy.serial`.
+static AHEAD_PENDING: Mutex<Vec<(u64, ID3D12Fence, u64)>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -168,6 +170,57 @@ pub(crate) fn drain() -> usize {
     waiting
 }
 
+/// Synchronizes a `PENDING` copy-queue upload of `copy` onto `queue` (typically
+/// the direct queue) via GPU-side `queue.Wait(&copy_fence, val)` without
+/// blocking the CPU when the copy job has already been submitted.
+/// Returns `Ok(true)` if a cross-queue GPU wait was issued.
+pub(crate) fn sync_on_queue(
+    copy: &HostTexture,
+    queue: &ID3D12CommandQueue,
+) -> windows::core::Result<bool> {
+    if copy.ahead.load(std::sync::atomic::Ordering::Acquire) != PENDING {
+        return Ok(false);
+    }
+    let serial = copy.serial;
+    let started = std::time::Instant::now();
+    loop {
+        let submitted = {
+            let pending = AHEAD_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .iter()
+                .find(|(s, _, _)| *s == serial)
+                .map(|(_, f, v)| (f.clone(), *v))
+        };
+        if let Some((fence, val)) = submitted {
+            // SAFETY: live fence and queue of ours.
+            let completed = unsafe { fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x887A_0005_u32 as i32,
+                )));
+            }
+            if completed < val {
+                // SAFETY: live fence and queue of ours.
+                unsafe { queue.Wait(&fence, val)? };
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        if !way.iter().any(|(s, _)| *s == serial) {
+            return Ok(false);
+        }
+        if started.elapsed().as_millis() >= 2000 {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8000_4005_u32 as i32,
+            )));
+        }
+        let _ = LANDED
+            .wait_timeout(way, std::time::Duration::from_millis(5))
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
@@ -179,6 +232,16 @@ pub(crate) fn listed(copy: &HostTexture) {
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    let still_in_flight = way.iter().any(|(serial, _)| *serial == copy.serial);
+    drop(way);
+    if still_in_flight && let Some(host) = crate::host::host() {
+        if let Err(e) = sync_on_queue(copy, host.queue()) {
+            crate::host::fail(format_args!(
+                "ahead copy-queue sync failed for texture serial {} ({e})",
+                copy.serial
+            ));
+        }
     }
 }
 
@@ -253,14 +316,24 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            let mut submitted_to_gpu = false;
+            match self.copy(&jobs, value, &mut submitted_to_gpu) {
+                Ok(()) => finish(jobs),
+                Err(e) => {
+                    tracing::error!(error = %e, submitted_to_gpu, value, "uploads ahead copy-queue batch failed");
+                    if submitted_to_gpu {
+                        let _keep_alive = jobs;
+                        crate::host::fail(format_args!(
+                            "uploads ahead copy-queue fence {value} unconfirmed after submission ({e})"
+                        ));
+                    }
+                    revert_unsubmitted(jobs);
+                }
             }
-            finish(jobs);
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+    fn copy(&self, jobs: &[Arc<Job>], value: u64, submitted_to_gpu: &mut bool) -> windows::core::Result<()> {
         for job in jobs {
             job.staging.refresh();
         }
@@ -276,12 +349,47 @@ impl Worker {
             // (Fox V, `VICTORY_PAGE_POOL`) Copies on pages have their tiles
             // mapped on the host's queue: this queue waits for that first.
             crate::pool::pages_ready(&self.queue);
+            {
+                let mut pending = AHEAD_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                for job in jobs {
+                    pending.push((job.copy.serial, self.fence.clone(), value));
+                }
+            }
+            LANDED.notify_all();
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            *submitted_to_gpu = true;
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            let completed = self.fence.GetCompletedValue();
+            if completed == u64::MAX || completed < value {
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x887A_0005_u32 as i32,
+                )));
+            }
         }
         Ok(())
+    }
+}
+
+fn revert_unsubmitted(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        job.copy.ahead.store(NONE, std::sync::atomic::Ordering::Release);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+    }
+    {
+        let mut pending = AHEAD_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|(serial, _, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+    }
+    {
+        let mut pending = AHEAD_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|(serial, _, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        LANDED.notify_all();
     }
 }
 
@@ -343,6 +451,10 @@ fn finish(jobs: Vec<Arc<Job>>) {
     }
     // Remove from `ON_THEIR_WAY` only after `job.then` callbacks have queued
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
+    {
+        let mut pending = AHEAD_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|(serial, _, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+    }
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
