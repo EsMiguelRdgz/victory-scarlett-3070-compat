@@ -7294,11 +7294,18 @@ impl Host {
         Some(self.make_rtv(resource, checked.as_ref()))
     }
 
-    /// (M3E-A E2) A null render target view in `format` (0: RGBA8), bound
-    /// where a target's view was refused: draws write nothing to it.
+    /// (M3E-A E2, M3E-B TD-M3EA-8) A null render target view in `format`
+    /// (falling back to RGBA8 UNORM for unknown, typeless, depth/stencil, or
+    /// block-compressed formats), bound where a target's view was refused:
+    /// draws write nothing to it.
     pub(crate) fn null_rtv(&self, format: DXGI_FORMAT) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let raw = format.0 as u32;
+        let valid_rtv = raw != 0
+            && !crate::resource::is_typeless(raw)
+            && !crate::resource::DEPTH_FORMATS.iter().any(|&(d, _)| d == raw)
+            && !matches!(raw, 21 | 22 | 46 | 47 | 70..=84 | 94..=99);
         let desc = D3D12_RENDER_TARGET_VIEW_DESC {
-            Format: if format.0 == 0 { DXGI_FORMAT_R8G8B8A8_UNORM } else { format },
+            Format: if valid_rtv { format } else { DXGI_FORMAT_R8G8B8A8_UNORM },
             ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
             ..Default::default()
         };

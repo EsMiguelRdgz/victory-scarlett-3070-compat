@@ -25,11 +25,11 @@ const COPY_DEST: u32 = 0x400;
 const COPY_SOURCE: u32 = 0x800;
 const RENDER_TARGET: u32 = 0x4;
 
-fn refused() -> [u64; 6] {
+fn refused() -> [u64; 7] {
     std::array::from_fn(|i| REFUSED[i].load(Relaxed))
 }
 
-fn delta(before: [u64; 6], why: Refusal) -> u64 {
+fn delta(before: [u64; 7], why: Refusal) -> u64 {
     REFUSED[why as usize].load(Relaxed) - before[why as usize]
 }
 

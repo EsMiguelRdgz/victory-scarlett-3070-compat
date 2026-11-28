@@ -60,10 +60,12 @@ pub(crate) enum Refusal {
     /// No description for a typeless resource (D3D12 requires one to give
     /// the view a format).
     Typeless = 5,
+    /// Incompatible or disallowed view format (`descriptor::host::fits`).
+    Format = 6,
 }
 
 /// Views refused since the start, by [`Refusal`].
-pub(crate) static REFUSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static REFUSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// `ArraySize`/`NumCubes` of `-1` written out as the remaining count.
 pub(crate) static NORMALIZED: AtomicU64 = AtomicU64::new(0);
@@ -309,6 +311,9 @@ pub(crate) fn uav(d: &mut D3D12_UNORDERED_ACCESS_VIEW_DESC, s: &Shape) -> Result
 /// A render-target view of a texture `s`, normalised in place.
 pub(crate) fn rtv(d: &mut D3D12_RENDER_TARGET_VIEW_DESC, s: &Shape) -> Result<(), Refusal> {
     let format = d.Format.0 as u32;
+    // (M3E-B TD-M3EA-7) A typeless resource requires an explicit typed format
+    // (DXGI_FORMAT_UNKNOWN is rejected); a typeless view format is always invalid.
+    need(!(s.typeless && format == 0) && !crate::resource::is_typeless(format), Refusal::Typeless)?;
     // SAFETY (each arm): the union member the dimension names.
     unsafe {
         match d.ViewDimension {
@@ -364,6 +369,10 @@ pub(crate) fn rtv(d: &mut D3D12_RENDER_TARGET_VIEW_DESC, s: &Shape) -> Result<()
 /// A depth-stencil view of a texture `s`, normalised in place. (`Flags` are
 /// not checked: the host copy keeps the title's depth format.)
 pub(crate) fn dsv(d: &mut D3D12_DEPTH_STENCIL_VIEW_DESC, s: &Shape) -> Result<(), Refusal> {
+    let format = d.Format.0 as u32;
+    // (M3E-B TD-M3EA-7) A typeless resource requires an explicit typed format
+    // (DXGI_FORMAT_UNKNOWN is rejected); a typeless view format is always invalid.
+    need(!(s.typeless && format == 0) && !crate::resource::is_typeless(format), Refusal::Typeless)?;
     // SAFETY (each arm): the union member the dimension names.
     unsafe {
         match d.ViewDimension {
@@ -424,7 +433,9 @@ pub(crate) fn rebase_srv(d: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
     let shift = |most: &mut u32, count: &mut u32, clamp: &mut f32| {
         let lost = base.saturating_sub(*most);
         *most = most.saturating_sub(base);
-        if *count != u32::MAX {
+        // (M3E-B TD-M3EA-6) Preserve MipLevels == 0 so `views::srv` refuses it
+        // as `Refusal::Mips` instead of promoting it to 1.
+        if *count != u32::MAX && *count != 0 {
             *count = count.saturating_sub(lost).max(1);
         }
         *clamp = (*clamp - base as f32).max(0.0);

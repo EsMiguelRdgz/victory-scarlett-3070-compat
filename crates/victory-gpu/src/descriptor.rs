@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(all(test, windows))]
+mod m3eb_tests;
 #[cfg(windows)]
 pub(crate) mod views;
 
