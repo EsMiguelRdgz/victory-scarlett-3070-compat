@@ -475,23 +475,8 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // The lists taken: where its one host list is (entry, place), or none
-    // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
     for &this in lists {
         if this.is_null() {
-            continue;
-        }
-        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
-            match at {
-                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
-                _ => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!("a list named twice by a submission that waits for memory values runs once")
-                    });
-                }
-            }
             continue;
         }
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -503,7 +488,6 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         };
         let uploads = std::sync::Arc::clone(&list.uploads);
         let state = std::sync::Arc::clone(&list.state);
-        let single = list.earlier.is_empty() && list.gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = list
             .earlier
             .iter()
@@ -526,7 +510,6 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 _state: state,
             },
         ));
-        let mut last = None;
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
@@ -536,9 +519,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
-            last = Some((entry, place));
         }
-        seen.push((this, if single { last } else { None }));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -2663,6 +2644,76 @@ pub(crate) mod tests {
     /// while the list remains un-reset; and calling `Reset()` while a second
     /// submission is still in flight must leave the in-flight submission
     /// owning its `HostList` and dynamic slots until that submission retires.
+    #[cfg(windows)]
+    #[test]
+    fn repeated_closed_recording_copies_each_submission_value() {
+        use std::sync::{Arc, Mutex};
+        if std::env::var_os("SCARLETT_REPLAY_FIXTURE").is_none() {
+            // A child owns its device, settings and deadline. An unexpected
+            // blocked wait cannot stall the workspace harness.
+            let name = std::thread::current().name().unwrap().to_owned();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+                .env("SCARLETT_REPLAY_FIXTURE", "1").env("VICTORY_D3D12_WARP", "1")
+                .env("VICTORY_LATE_WAIT", "1").env("VICTORY_RELAY", "0")
+                .stdout(std::process::Stdio::null()).spawn().unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    if status.code() == Some(77) {
+                        eprintln!("VICTORY_UNAVAILABLE: WARP host device required for numerical replay");
+                        return;
+                    }
+                    assert!(status.success(), "replay fixture exited {status}");
+                    return;
+                }
+                if std::time::Instant::now() >= until {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("replay fixture timed out");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        let Some(device) = crate::host::host() else { std::process::exit(77) };
+        let null = std::ptr::null();
+        let (mut allocator, mut guest) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut guest), S_OK);
+        let list = host_list(guest).unwrap();
+        let (upload, mapped) = list.upload(device, 4).unwrap();
+        let back = device.read_back_buffer(4).unwrap();
+        let mut word = Box::new(0u32);
+        let dest = std::ptr::from_mut(&mut *word) as usize;
+        let mapped = mapped as usize;
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let previous = observations.clone();
+        list.defer_host(move || {
+            let mut values = previous.lock().unwrap();
+            // All callbacks run under the submit lock. Only the fixture lands
+            // flights. This source is updated after each prior copy-back.
+            values.push(unsafe { (dest as *const u32).read() });
+            unsafe { (mapped as *mut u32).write(0x1234_0000 + values.len() as u32) };
+        });
+        unsafe { list.list.CopyBufferRegion(&back, 0, &upload, 0, 4) };
+        list.defer_read_back(back, dest as *mut u8, [4, 1, 4]);
+        assert_eq!(close(guest), S_OK);
+        device.execute(&[list, list]);
+        assert_eq!(*word, 0x1234_0002);
+        let (first, order) = detach(&[guest]);
+        device.execute_late(first, order);
+        let (second, order) = detach(&[guest]);
+        device.execute_late(second, order);
+        assert_eq!(reset(guest, allocator, null), S_OK);
+        crate::host::settle_for_fence();
+        assert_eq!(*word, 0x1234_0004);
+        assert_eq!(*observations.lock().unwrap(), [0, 0x1234_0001, 0x1234_0002, 0x1234_0003]);
+        let release = |o| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(guest), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
     #[cfg(windows)]
     #[test]
     fn repeated_submission_without_reset_preserves_host_list_and_dynamic_slots() {

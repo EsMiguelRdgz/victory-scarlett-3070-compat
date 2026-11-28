@@ -667,7 +667,7 @@ fn changed_slots(
 /// The biggest there is. `VICTORY_LENT_HEAP=0`: none, such a dispatch is
 /// dropped, as before.
 #[cfg(windows)]
-pub(crate) fn lent_heap() -> Option<usize> {
+pub(crate) fn lent_heap() -> Option<object::GuestRef> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
         return None;
@@ -679,16 +679,16 @@ pub(crate) fn lent_heap() -> Option<usize> {
         .map(|&(_, _, h, _)| (h, unsafe { &*(h as *const Heap) }))
         .filter(|(_, heap)| !heap.samplers() && heap.host.get().is_some())
         .max_by_key(|(_, heap)| heap.desc.count)
-        .map(|(h, _)| h)
+        .and_then(|(h, _)| object::GuestRef::acquire(h as This))
 }
 
 /// `f` of the title heap at `heap`, if that heap still exists; it stays
 /// until `f` is done.
 #[cfg(windows)]
-pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T> {
+pub(crate) fn with_heap<T>(heap_id: u64, f: impl FnOnce(&Heap) -> T) -> Option<T> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     // SAFETY: registered heaps are live (removed when dropped).
-    heaps.iter().any(|&(_, _, h, _)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
+    heaps.iter().find(|entry| entry.3 == heap_id).map(|entry| f(unsafe { &*(entry.2 as *const Heap) }))
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap with
@@ -736,16 +736,6 @@ pub(crate) fn constant_slot(
         && let Some(host) = unsafe { &*(h as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Heap {
-    fn drop(&mut self) {
-        bump_descriptor_generation();
-        let id = self.id;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, _, h_id)| h_id != id);
     }
 }
 
@@ -851,6 +841,17 @@ impl RtvRecord {
     }
 }
 
+// Copy only the record bytes under this lock. Never hold it across device
+// calls, mirror work, final Release, or a queue wait.
+static RECORD_BYTES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Safety: handle addresses a live descriptor with initialized bytes valid for T.
+pub(crate) unsafe fn read_record<T: Copy>(handle: u64) -> T {
+    let _bytes = RECORD_BYTES.read().unwrap_or_else(|e| e.into_inner());
+    // The descriptor caller owns readable storage of the requested layout.
+    unsafe { (handle as *const T).read_unaligned() }
+}
+
 /// Device method: records the view at `handle` (descriptor memory).
 pub(crate) extern "system" fn create_rtv(
     _: This,
@@ -858,6 +859,10 @@ pub(crate) extern "system" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    write_target(resource, desc, handle, RTV_TAG);
+}
+
+fn write_target(resource: This, desc: *const [u32; 6], handle: u64, tag: u32) {
     if handle == 0 {
         return;
     }
@@ -865,28 +870,25 @@ pub(crate) extern "system" fn create_rtv(
     let described = unsafe { desc.as_ref() };
     let generation = rtv_generation_for(resource);
     let record = RtvRecord {
-        tag: RTV_TAG,
+        tag,
         described: u32::from(described.is_some()),
         resource,
         desc: described.copied().unwrap_or_default(),
         generation,
     };
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
+    let _bytes = RECORD_BYTES.write().unwrap_or_else(|e| e.into_inner());
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
 }
 
 /// Device method: a depth view, recorded as render target views are.
 pub(crate) extern "system" fn create_dsv(
-    this: This,
+    _: This,
     resource: This,
     desc: *const [u32; 6],
     handle: u64,
 ) {
-    create_rtv(this, resource, desc, handle);
-    if handle != 0 {
-        // SAFETY: just written by `create_rtv`.
-        unsafe { (handle as *mut u32).write_unaligned(DSV_TAG) };
-    }
+    write_target(resource, desc, handle, DSV_TAG);
 }
 const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
@@ -1324,7 +1326,10 @@ fn record(handle: u64, view: View) {
     }
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    {
+        let _bytes = RECORD_BYTES.write().unwrap_or_else(|e| e.into_inner());
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    }
     #[cfg(windows)]
     mirror(handle);
 }
@@ -1345,7 +1350,6 @@ pub(crate) fn bump_descriptor_generation() {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    bump_descriptor_generation();
     rtv_resources()
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -1357,6 +1361,7 @@ pub(crate) fn forget(resource: usize) {
         .remove(&resource);
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
+        bump_descriptor_generation();
         return;
     };
     for i in entries {
@@ -1373,6 +1378,7 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    bump_descriptor_generation();
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1390,14 +1396,43 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn owned_view_at(i: u32, generation: u32) -> Option<(View, [Option<object::GuestRef>; 2])> {
+    if generation >> KIND_SHIFT != 0 {
+        return Some((view_at(i, generation)?, [None, None]));
+    }
+    let views = views_read();
+    let (view, current) = views.list.get(i as usize)?;
+    if *current != generation { return None; }
+    let view = view.clone();
+    let resources = view.resources();
+    let owners = resources.map(|r| (r != 0).then(|| object::GuestRef::acquire(r as This)).flatten());
+    drop(views);
+    resources.iter().zip(&owners).all(|(&r, owner)| r == 0 || owner.is_some()).then_some((view, owners))
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let words = unsafe { read_record::<[u32; 3]>(handle) };
     (words[0] == VIEW_TAG).then_some(words)
+}
+
+pub(crate) struct TargetRecord {
+    record: RtvRecord,
+    owner: Option<object::GuestRef>,
+}
+
+impl std::ops::Deref for TargetRecord {
+    type Target = RtvRecord;
+    fn deref(&self) -> &RtvRecord { &self.record }
+}
+
+impl TargetRecord {
+    pub(crate) fn take_owner(&mut self) -> Option<object::GuestRef> { self.owner.take() }
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -1406,7 +1441,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = unsafe { read_record::<[u32; 3]>(handle) };
     if tag != VIEW_TAG {
         return None;
     }
@@ -1501,6 +1536,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     };
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        let bytes = RECORD_BYTES.write().unwrap_or_else(|e| e.into_inner());
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
@@ -1511,6 +1547,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
+        drop(bytes);
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
@@ -1570,33 +1607,33 @@ pub(crate) extern "system" fn copy(
 }
 
 /// The view recorded at `handle`, if one is.
-pub(crate) fn rtv_record(handle: u64) -> Option<RtvRecord> {
+pub(crate) fn rtv_record(handle: u64) -> Option<TargetRecord> {
     tagged_record(handle, RTV_TAG)
 }
 
 /// The depth view recorded at `handle`, if one is.
-pub(crate) fn dsv_record(handle: u64) -> Option<RtvRecord> {
+pub(crate) fn dsv_record(handle: u64) -> Option<TargetRecord> {
     tagged_record(handle, DSV_TAG)
 }
 
-fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
+fn tagged_record(handle: u64, tag: u32) -> Option<TargetRecord> {
     if handle == 0 {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let record = unsafe { (handle as *const RtvRecord).read_unaligned() };
+    let record = unsafe { read_record::<RtvRecord>(handle) };
     if record.tag != tag {
         return None;
     }
     if record.resource.is_null() {
-        return (record.generation == 0).then_some(record);
+        return (record.generation == 0).then_some(TargetRecord { record, owner: None });
     }
-    let live = rtv_resources()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(record.resource as usize))
-        .copied();
-    (live == Some(record.generation)).then_some(record)
+    let live = rtv_resources().read().unwrap_or_else(|e| e.into_inner());
+    if live.get(&(record.resource as usize)) != Some(&record.generation) {
+        return None;
+    }
+    let owner = object::GuestRef::acquire(record.resource)?;
+    Some(TargetRecord { record, owner: Some(owner) })
 }
 
 /// Device method.
@@ -1667,7 +1704,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Heap>(this)
+    object::release_registered::<Heap>(this, || {
+        #[cfg(windows)]
+        SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner()).retain(|entry| entry.2 != this as usize);
+        bump_descriptor_generation();
+    })
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
@@ -2195,42 +2236,21 @@ mod tests {
         assert_eq!(rec_dsv.resource as usize, tex_addr);
         assert!(rtv_record(h_rtv_null).is_some(), "typed null RTV must resolve");
 
-        // Release the guest resource (which invokes `descriptor::forget`).
         let release = slot::<extern "system" fn(This) -> u32>(tex, 0x10);
-        assert_eq!(release(tex), 0);
-
-        assert!(
-            rtv_record(h_rtv_old).is_none(),
-            "stale RTV record must return None after resource destruction"
-        );
-        assert!(
-            dsv_record(h_dsv_old).is_none(),
-            "stale DSV record must return None after resource destruction"
-        );
-        assert!(
-            rtv_record(h_rtv_null).is_some(),
-            "typed null RTV must remain valid after unrelated resource destruction"
-        );
-
-        // Simulate raw-pointer ABA: a new resource reuses `tex_addr` and gets a
-        // fresh RTV. The old RTV handle must STILL return None, and the new RTV
-        // must have a distinct generation key.
-        create_rtv(null, tex_addr as This, &desc, h_rtv_new);
-        assert!(
-            rtv_record(h_rtv_old).is_none(),
-            "stale RTV record must remain invalid even if a new resource reuses the same address (ABA)"
-        );
-        let rec_new = rtv_record(h_rtv_new).expect("new RTV at reused address must resolve");
-        assert_ne!(
-            rec_new.generation, rec_rtv.generation,
-            "reused address must receive a distinct monotonic RTV generation"
-        );
-        #[cfg(windows)]
-        assert_ne!(rec_new.key(), rec_rtv.key(), "RtvRecord::key must distinguish generations");
-
-        // Clean up the synthetic ABA entry.
+        assert_eq!(release(tex), 2);
+        let old_generation = rec_rtv.generation;
+        // Rotate the registry entry on the same *live allocation* to model
+        // address reuse without manufacturing a pointer to a freed object.
         forget(tex_addr);
+        assert!(rtv_record(h_rtv_old).is_none());
+        assert!(dsv_record(h_dsv_old).is_none());
+        create_rtv(null, tex, &desc, h_rtv_new);
+        let rec_new = rtv_record(h_rtv_new).unwrap();
+        assert_ne!(old_generation, rec_new.generation);
+        assert!(rtv_record(h_rtv_old).is_none());
+        drop((rec_new, rec_rtv, rec_dsv));
         assert!(rtv_record(h_rtv_new).is_none());
+        assert!(rtv_record(h_rtv_null).is_some());
     }
 
     /// P2-5: Dynamic descriptor release and deferred constant-slot updates must

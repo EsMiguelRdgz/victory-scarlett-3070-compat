@@ -71,6 +71,33 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// An owned reference obtained while the caller or a registry still protects
+/// the allocation. A zero reference count is terminal.
+#[derive(Debug)]
+pub(crate) struct GuestRef(usize);
+
+impl GuestRef {
+    pub(crate) fn acquire(this: This) -> Option<Self> {
+        if this.is_null() { return None; }
+        let refs = &unsafe { &*this }.refs;
+        refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            if n == 0 { None } else { n.checked_add(1) }
+        }).ok().map(|_| Self(this as usize))
+    }
+
+    pub(crate) fn address(&self) -> usize { self.0 }
+}
+
+impl Drop for GuestRef {
+    fn drop(&mut self) {
+        let this = self.0 as This;
+        // SAFETY: every owned guest object has IUnknown::Release at slot 2.
+        let release: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*this).functions.add(2)) };
+        release(this);
+    }
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -132,10 +159,15 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_registered::<T>(this, || {})
+}
+
+pub(crate) fn release_registered<T>(this: This, unregister: impl FnOnce()) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            unregister();
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {

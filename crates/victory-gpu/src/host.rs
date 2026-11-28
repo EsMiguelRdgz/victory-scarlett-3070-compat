@@ -1360,7 +1360,72 @@ impl Drop for PreludeSlot {
     }
 }
 
+// Admission is shared by CPU descriptor producers. Dispatch and fence
+// publication are one exclusive operation. No CPU landing work is needed to
+// release a producer: only the native direct-queue fence is consulted.
+#[derive(Default)]
+struct DescriptorAccess {
+    producers: usize,
+    fence_point: u64,
+}
+static DESCRIPTOR_ACCESS: (Mutex<DescriptorAccess>, std::sync::Condvar) =
+    (Mutex::new(DescriptorAccess { producers: 0, fence_point: 0 }), std::sync::Condvar::new());
+
+pub(crate) struct DescriptorWrite;
+pub(crate) fn descriptor_write() -> DescriptorWrite {
+    let mut state = DESCRIPTOR_ACCESS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if state.fence_point != 0 {
+        let fence = &HOST.get().and_then(Option::as_ref).expect("submitted host").fence;
+        let point = state.fence_point;
+        // Use a private event. A timeout never licenses overwriting a live slot.
+        let confirmed = unsafe {
+            let mut value = fence.GetCompletedValue();
+            if value < point {
+                let event = CreateEventW(None, false, false, None);
+                if let Ok(event) = event {
+                    let signalled = fence.SetEventOnCompletion(point, event).is_ok()
+                        && WaitForSingleObject(event, 60_000) == windows::Win32::Foundation::WAIT_OBJECT_0;
+                    let _ = windows::Win32::Foundation::CloseHandle(event);
+                    value = if signalled { fence.GetCompletedValue() } else { 0 };
+                }
+            }
+            value >= point && value != u64::MAX
+        };
+        if !confirmed {
+            drop(state);
+            fail(format_args!("descriptor mutation could not confirm direct fence {point}"));
+        }
+        state.fence_point = 0;
+    }
+    state.producers += 1;
+    DescriptorWrite
+}
+
+impl Drop for DescriptorWrite {
+    fn drop(&mut self) {
+        let mut state = DESCRIPTOR_ACCESS.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.producers -= 1;
+        if state.producers == 0 { DESCRIPTOR_ACCESS.1.notify_all(); }
+    }
+}
+
+fn send_with_descriptors<T>(point: u64, send: impl FnOnce() -> T) -> T {
+    let state = DESCRIPTOR_ACCESS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = DESCRIPTOR_ACCESS.1.wait_while(state, |s| s.producers != 0)
+        .unwrap_or_else(|e| e.into_inner());
+    state.fence_point = point;
+    send()
+}
+
+fn repeated_recording(runs: &[&HostList]) -> bool {
+    if runs.len() < 2 { return false; }
+    let mut seen = std::collections::HashSet::new();
+    runs.iter().any(|&list| !seen.insert(std::ptr::from_ref(list)))
+}
+
 pub(crate) struct HostList {
+    recording_id: std::sync::atomic::AtomicU64,
+    last_use: std::sync::atomic::AtomicU64,
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
@@ -3764,6 +3829,8 @@ fn late_helper() {
 /// the card has run them and looks at what queues hold, and with [`relay`]
 /// the one that lands flights.
 fn late_threads() {
+    #[cfg(test)]
+    if std::env::var_os("SCARLETT_REPLAY_FIXTURE").is_some() { return; }
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
@@ -4623,6 +4690,8 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
+                recording_id: std::sync::atomic::AtomicU64::new(next_epoch()),
+                last_use: std::sync::atomic::AtomicU64::new(0),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -5673,7 +5742,11 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        if repeated_recording(runs) {
+            self.submit_repeated(runs);
+        } else {
+            self.submit(runs, &[], false);
+        }
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -5698,6 +5771,13 @@ impl Host {
     /// at each place of `order` in `parts` ([`joins`]).
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
+        let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
+        if repeated_recording(&runs) {
+            // Each occurrence owns a separate refresh/execute/readback interval.
+            self.submit_repeated(&runs);
             crate::list::recycle(lists, &order);
             return;
         }
@@ -6010,7 +6090,20 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
+    fn submit_repeated(&self, runs: &[&HostList]) {
+        let mut guard = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        for &list in runs {
+            (guard, _) = self.submit_locked(guard, &[list], &[], false);
+        }
+    }
+
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        let guard = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, sent) = self.submit_locked(guard, runs, parts, late);
+        sent.map(|sent| (guard, sent))
+    }
+
+    fn submit_locked<'a>(&'a self, mut submitted: std::sync::MutexGuard<'a, u64>, runs: &[&HostList], parts: &[usize], late: bool) -> (std::sync::MutexGuard<'a, u64>, Option<Sent>) {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6018,7 +6111,6 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6031,6 +6123,12 @@ impl Host {
         // what they write.
         // Or the reads are done on the card, behind the flights.
         // (Coder W, `VICTORY_FILL_FROM_PLACED`) Fills that read a copy at its place read its source.
+        // Shared closed recordings own mutable upload/readback and scratch
+        // storage. Land their prior CPU effects before preparing the next use.
+        let finished = FINISHED.load(Ordering::Acquire);
+        if runs.iter().any(|l| l.last_use.load(Ordering::Acquire) > finished) {
+            self.settle(&mut submitted, WHY_SYNC);
+        }
         if late && place::fill_from_placed() != 0 {
             let written = line().written.clone();
             place::redirect_fills(runs, &written);
@@ -6103,6 +6201,7 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        for list in runs { list.last_use.store(this_submission, Ordering::Release); }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -6284,14 +6383,14 @@ impl Host {
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
+            let signalled = send_with_descriptors(*submitted, || unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
-            };
+            });
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6321,7 +6420,7 @@ impl Host {
                 writes,
             };
             working(was_working);
-            return Some((submitted, sent));
+            return (submitted, Some(sent));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -6346,11 +6445,11 @@ impl Host {
             }
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
-            let signalled = unsafe {
+            let signalled = send_with_descriptors(*submitted, || unsafe {
                 self.queue.ExecuteCommandLists(group);
-                self.card_sent();
                 self.queue.Signal(&self.fence, *submitted)
-            };
+            });
+            self.card_sent();
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             let waited = match signalled {
@@ -6485,7 +6584,7 @@ impl Host {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
         working(was_working);
-        None
+        (submitted, None)
     }
 
     /// With `VICTORY_D3D12_DRED`: the faulting address and the allocations
@@ -6909,7 +7008,10 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
+    pub(crate) fn recording_id(&self) -> u64 { self.recording_id.load(Ordering::Relaxed) }
+
     pub(crate) fn reset(&self) {
+        self.recording_id.store(next_epoch(), Ordering::Relaxed);
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -12232,8 +12334,49 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             .env("VICTORY_SPLIT_WAITS", "0")
             .env("VICTORY_MAX_PRELUDES", "0")
             .output().unwrap();
+        if mode == "descriptor-gate" && output.status.code() == Some(77) {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host fence required");
+            return false;
+        }
         assert_eq!(output.status.code(), Some(73), "{}", String::from_utf8_lossy(&output.stderr));
         false
+    }
+
+    #[test]
+    fn descriptor_publication_waits_for_all_producers_and_its_fence() {
+        if !failure_child("descriptor-gate") { return; }
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let Some(host) = super::host() else { std::process::exit(77) };
+        let point = unsafe { host.fence.GetCompletedValue() } + 2;
+        let first = super::descriptor_write();
+        let (ready, entered) = channel();
+        let (release, released) = channel();
+        let other = std::thread::spawn(move || {
+            let _guard = super::descriptor_write();
+            ready.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (sent, publication) = channel();
+        let sender = std::thread::spawn(move || super::send_with_descriptors(point, || sent.send(()).unwrap()));
+        drop(first);
+        assert!(publication.recv_timeout(Duration::from_millis(30)).is_err());
+        release.send(()).unwrap();
+        publication.recv_timeout(Duration::from_secs(2)).unwrap();
+        other.join().unwrap();
+        sender.join().unwrap();
+        unsafe { host.fence.Signal(point - 1).unwrap() };
+        let (done, observed) = channel();
+        let producer = std::thread::spawn(move || {
+            let _guard = super::descriptor_write();
+            done.send(()).unwrap();
+        });
+        assert!(observed.recv_timeout(Duration::from_millis(30)).is_err());
+        unsafe { host.fence.Signal(point).unwrap() };
+        observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        producer.join().unwrap();
+        std::process::exit(73)
     }
 
     static COMPLETION_WORD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
