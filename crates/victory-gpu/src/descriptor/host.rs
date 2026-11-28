@@ -7726,3 +7726,8 @@ mod m3ea_tests;
 #[cfg(all(test, windows))]
 #[path = "m3ec_tests.rs"]
 mod m3ec_tests;
+
+/// (M3E-V) Integrated synthetic graphics fixtures.
+#[cfg(all(test, windows))]
+#[path = "m3ev_tests.rs"]
+mod m3ev_tests;
