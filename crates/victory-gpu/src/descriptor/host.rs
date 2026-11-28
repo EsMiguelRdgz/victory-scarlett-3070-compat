@@ -2003,7 +2003,6 @@ impl DynamicRangeAllocator {
 }
 
 /// Snapshot of a `HostHeap`'s dynamic descriptor pool health and fragmentation.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DynamicTelemetry {
     pub(crate) capacity: u32,
@@ -2019,14 +2018,21 @@ pub(crate) struct DynamicTelemetry {
 
 /// Process-wide telemetry for dynamic descriptor ranges retained by closed
 /// recordings and reclamation latency.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClosedRetentionTelemetry {
     pub(crate) retained_ranges: u64,
     pub(crate) retained_slots: u64,
+    /// Recordings whose dynamic ranges were given back (closed or not), and
+    /// the CPU time of those release calls (reclamation *cost*).
     pub(crate) reclaim_count: u64,
     pub(crate) reclaim_total_ns: u64,
     pub(crate) reclaim_max_ns: u64,
+    /// Closed recordings given back, and the time from their `Close` to the
+    /// release (reclamation *latency*: GPU completion, guest reset or
+    /// destruction, whichever let them go).
+    pub(crate) latency_count: u64,
+    pub(crate) latency_total_ns: u64,
+    pub(crate) latency_max_ns: u64,
 }
 
 static RETAINED_CLOSED_RANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2034,6 +2040,16 @@ static RETAINED_CLOSED_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 static RECLAIM_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RECLAIM_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RECLAIM_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LATENCY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LATENCY_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LATENCY_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn note_reclaim_latency_ns(ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    LATENCY_COUNT.fetch_add(1, Relaxed);
+    LATENCY_TOTAL_NS.fetch_add(ns, Relaxed);
+    LATENCY_MAX_NS.fetch_max(ns, Relaxed);
+}
 
 pub(crate) fn note_closed_retained(ranges: u64, slots: u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2056,7 +2072,6 @@ pub(crate) fn note_reclaim_ns(ns: u64) {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn closed_retention_telemetry() -> ClosedRetentionTelemetry {
     use std::sync::atomic::Ordering::Relaxed;
     ClosedRetentionTelemetry {
@@ -2065,7 +2080,51 @@ pub(crate) fn closed_retention_telemetry() -> ClosedRetentionTelemetry {
         reclaim_count: RECLAIM_COUNT.load(Relaxed),
         reclaim_total_ns: RECLAIM_TOTAL_NS.load(Relaxed),
         reclaim_max_ns: RECLAIM_MAX_NS.load(Relaxed),
+        latency_count: LATENCY_COUNT.load(Relaxed),
+        latency_total_ns: LATENCY_TOTAL_NS.load(Relaxed),
+        latency_max_ns: LATENCY_MAX_NS.load(Relaxed),
     }
+}
+
+/// One line for the periodic (every 5 s) status report: the dynamic pool of
+/// the title's largest view heap and the closed-recording retention totals.
+/// Bounded: one line per report, no lock waited for (`with_view_heap` only
+/// tries the heap registry), one short allocator lock to read three O(1)
+/// tree facts. Nothing here runs on the allocation or release path.
+pub(crate) fn dynamic_report_line() -> String {
+    let retained = closed_retention_telemetry();
+    let pool = super::with_view_heap(HostHeap::dynamic_telemetry);
+    format_dynamic_report(pool, retained)
+}
+
+pub(crate) fn format_dynamic_report(pool: Option<DynamicTelemetry>, retained: ClosedRetentionTelemetry) -> String {
+    let mean_ms = |total: u64, count: u64| total as f64 / 1e6 / count.max(1) as f64;
+    let pool = match pool {
+        Some(t) => format!(
+            "{} of {} slots taken ({:.1} %), peak {} ({:.1} %); largest free run {}, {} free runs, fragmentation {:.1} %; {} tables refused since the start",
+            t.used,
+            t.capacity,
+            100.0 * f64::from(t.used) / f64::from(t.capacity.max(1)),
+            t.peak_used,
+            100.0 * f64::from(t.peak_used) / f64::from(t.capacity.max(1)),
+            t.largest_available,
+            t.free_ranges,
+            f64::from(t.fragmentation_bps) / 100.0,
+            t.refusals
+        ),
+        None => "no view heap".to_owned(),
+    };
+    format!(
+        "dynamic descriptor slots: {pool}; closed lists hold {} slots in {} ranges; since the start {} closed lists given back {:.2} ms after Close on average (longest {:.1} ms), {} give-backs took {:.3} ms each (longest {:.3} ms)",
+        retained.retained_slots,
+        retained.retained_ranges,
+        retained.latency_count,
+        mean_ms(retained.latency_total_ns, retained.latency_count),
+        retained.latency_max_ns as f64 / 1e6,
+        retained.reclaim_count,
+        mean_ms(retained.reclaim_total_ns, retained.reclaim_count),
+        retained.reclaim_max_ns as f64 / 1e6
+    )
 }
 
 impl HostHeap {
@@ -2113,7 +2172,6 @@ impl HostHeap {
     }
 
     /// Snapshot of this heap's dynamic descriptor pool telemetry.
-    #[allow(dead_code)]
     pub(crate) fn dynamic_telemetry(&self) -> DynamicTelemetry {
         use std::sync::atomic::Ordering::Relaxed;
         let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
@@ -3207,17 +3265,31 @@ impl HostHeap {
         {
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let given = allocator.release_and_detach(at, end, |sub_start, sub_end| {
-                for rel in sub_start..sub_end {
-                    let abs = (self.count + rel) as usize;
-                    let word = abs >> 6;
-                    let bit = 1u64 << (abs & 63);
-                    if self.kept_occupied[word].load(Acquire) & bit != 0 {
+                // Word at a time: 64 empty slots cost one load (this runs
+                // under the allocator lock every producer needs).
+                let (lo, hi) = ((self.count + sub_start) as usize, (self.count + sub_end) as usize);
+                let mut word = lo >> 6;
+                while word << 6 < hi {
+                    let base = word << 6;
+                    let mut mask = u64::MAX;
+                    if base < lo {
+                        mask &= u64::MAX << (lo - base);
+                    }
+                    if hi - base < 64 {
+                        mask &= (1u64 << (hi - base)) - 1;
+                    }
+                    let mut set = self.kept_occupied[word].load(Acquire) & mask;
+                    while set != 0 {
+                        let bit = set & set.wrapping_neg();
+                        set &= set - 1;
+                        let abs = base + bit.trailing_zeros() as usize;
                         let mut owner = self.kept[abs].lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(resource) = owner.take() {
                             self.kept_occupied[word].fetch_and(!bit, Release);
                             detached.push(resource);
                         }
                     }
+                    word += 1;
                 }
             });
             if given > 0 {
@@ -3443,13 +3515,24 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
-            let has_resource = resource.is_some();
-            let old = std::mem::replace(&mut *slot, resource);
+            // `kept_occupied` lets `release` skip slots that hold nothing
+            // without taking their mutex. The bit is set *before* the
+            // resource is stored and cleared *after* it is taken (both under
+            // this slot's mutex), so at every instant a set bit covers every
+            // held resource: a release that reads the bit as clear is
+            // ordered before this store, exactly as a release that took the
+            // mutex first was before the bitset. Under the mutex the bit
+            // equals `slot.is_some()`. (A store racing the release of its own
+            // slot is outside the ownership contract either way: the slot is
+            // returned holding the resource until its next owner's `keep`
+            // retires it. M3C-2AR review, finding P1-2.)
             let word = abs >> 6;
             let bit = 1u64 << (abs & 63);
-            if has_resource {
+            if resource.is_some() {
                 self.kept_occupied[word].fetch_or(bit, Release);
-            } else {
+            }
+            let old = std::mem::replace(&mut *slot, resource);
+            if slot.is_none() {
                 self.kept_occupied[word].fetch_and(!bit, Release);
             }
             old
@@ -3459,6 +3542,16 @@ impl HostHeap {
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
+    }
+
+    /// Whether slot `index` holds a resource, and whether its occupancy
+    /// bit says so (they must agree outside `keep`).
+    #[cfg(test)]
+    pub(crate) fn test_kept(&self, index: u32) -> (bool, bool) {
+        let held = self.kept_in(index).is_some();
+        let abs = index as usize;
+        let bit = self.kept_occupied[abs >> 6].load(std::sync::atomic::Ordering::Acquire) & (1u64 << (abs & 63)) != 0;
+        (held, bit)
     }
 
     /// What slot `index` views.
@@ -7291,6 +7384,163 @@ mod format_view_tests {
         assert_eq!(tel.free_ranges, 1);
         assert_eq!(tel.fragmentation_bps, 0);
         assert!(tel.peak_used > 0);
+    }
+
+    /// M3C-2AR: `release` scans the occupancy bitset a word at a time. Ranges
+    /// that start and end inside words, cross word boundaries and cover whole
+    /// words must detach exactly the resources inside them, clear exactly
+    /// their bits, and leave neighbours (including those sharing a word) held.
+    #[test]
+    fn release_detaches_exactly_the_range_across_bitset_words() {
+        let Some(heap) = super::HostHeap::new(false, 64) else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let host = super::host().unwrap();
+        let (buffer, _) = host.upload_buffer(256).expect("buffer");
+        let base = heap.count();
+        // 64 title slots: dynamic slot 0 is absolute 64, the start of word 1.
+        let ranges: &[(u32, u32)] = &[(3, 5), (60, 10), (70, 130), (200, 1), (255, 1), (256, 44)];
+        // Ranges inside one live allocation of the whole pool: release exact
+        // sub-ranges and check every slot after each.
+        let all = heap.dynamic(heap.dynamic_count()).expect("whole pool");
+        assert_eq!(all, base);
+        for rel in 0..400 {
+            heap.keep(base + rel, Some(buffer.clone()));
+        }
+        // Slots that never held anything inside released ranges cost nothing
+        // and must stay clear.
+        for rel in (256..300).step_by(2) {
+            heap.keep(base + rel, None);
+        }
+        let mut released = vec![false; 400];
+        for &(rel, n) in ranges {
+            heap.release(base + rel, n);
+            for r in rel..rel + n {
+                released[r as usize] = true;
+            }
+            for r in 0..400u32 {
+                let expect = !released[r as usize] && !((256..300).contains(&r) && r % 2 == 0);
+                assert_eq!(heap.test_kept(base + r), (expect, expect), "slot {r} after releasing {rel}+{n}");
+            }
+        }
+        heap.release(all, heap.dynamic_count());
+        assert_eq!(heap.dynamic_free(), heap.dynamic_count());
+        for r in 0..400u32 {
+            assert_eq!(heap.test_kept(base + r), (false, false));
+        }
+    }
+
+    /// M3C-2AR: the allocator holds no allocation identity. A stale release of
+    /// a range that was given back and then handed to another owner frees
+    /// that owner's slots: "already free" sub-ranges are ignored, but a
+    /// reallocated range is not free. This pins the limitation; production
+    /// safety rests on each recording draining its ranges exactly once
+    /// (`State::give_back_dynamic`), checked by the next test.
+    #[test]
+    fn stale_release_after_reallocation_is_not_detected_by_the_allocator() {
+        let mut a = super::DynamicRangeAllocator::new(64);
+        let first = a.alloc(8).unwrap();
+        assert_eq!(a.release_and_detach(first, first + 8, |_, _| {}), 8);
+        // Duplicate while still free: ignored.
+        assert_eq!(a.release_and_detach(first, first + 8, |_, _| panic!("free range detached")), 0);
+        // Reallocated to a new owner (best fit returns the same start).
+        let second = a.alloc(8).unwrap();
+        assert_eq!(second, first);
+        // The stale owner's duplicate now frees the new owner's range.
+        let mut detached = 0;
+        assert_eq!(a.release_and_detach(first, first + 8, |s, e| detached += e - s), 8);
+        assert_eq!(detached, 8);
+        assert_eq!(a.is_allocated(first), Some(false), "documented: identity is the caller's");
+    }
+
+    /// M3C-2AR: the production owner of dynamic ranges gives each back once.
+    /// `tables_done` (GPU completion) followed by `Drop` (reset/destruction),
+    /// or a second `tables_done` (re-run of a closed list), must not release
+    /// the same range again after another owner has taken it.
+    #[test]
+    fn recording_state_releases_each_dynamic_range_exactly_once() {
+        let Some(_) = super::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+        let heap = crate::descriptor::heap(heap_obj);
+        let host_heap = heap.host().expect("WARP host heap");
+        let cap = host_heap.dynamic_count();
+
+        let first = host_heap.dynamic(8).unwrap();
+        let mut state = crate::draw::State::default();
+        state.test_track_dynamic(heap.id(), first, 8);
+        state.mark_closed_retained();
+        state.tables_done();
+        assert_eq!(state.test_dynamic_len(), 0);
+        assert_eq!(host_heap.dynamic_free(), cap);
+
+        // Another owner takes exactly the same slots.
+        let other = host_heap.dynamic(8).unwrap();
+        assert_eq!(other, first);
+        // Re-run of the closed list, then its destruction: nothing released again.
+        state.tables_done();
+        drop(state);
+        assert_eq!(host_heap.dynamic_free(), cap - 8, "a stale give-back freed another owner's slots");
+        let t = host_heap.dynamic_telemetry();
+        assert_eq!(t.used, 8);
+        host_heap.release(other, 8);
+        assert_eq!(host_heap.dynamic_free(), cap);
+    }
+
+    /// M3C-2AR: closed-list retention telemetry across Close, a delayed give
+    /// back, and `Drop`: retained totals return to where they were, the
+    /// close-to-release latency is measured from `Close`, and a recording
+    /// never closed contributes no latency sample.
+    #[test]
+    fn closed_retention_latency_is_measured_from_close() {
+        let Some(_) = super::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let heap_obj = crate::descriptor::test_shader_visible_heap(false, 64);
+        let heap = crate::descriptor::heap(heap_obj);
+        let host_heap = heap.host().expect("WARP host heap");
+        let cap = host_heap.dynamic_count();
+
+        let before = super::closed_retention_telemetry();
+        let a = host_heap.dynamic(4).unwrap();
+        let b = host_heap.dynamic(12).unwrap();
+        let mut closed = crate::draw::State::default();
+        closed.test_track_dynamic(heap.id(), a, 4);
+        closed.test_track_dynamic(heap.id(), b, 12);
+        closed.mark_closed_retained();
+        closed.mark_closed_retained(); // a second Close counts nothing more
+        let held = super::closed_retention_telemetry();
+        assert_eq!(held.retained_slots - before.retained_slots, 16);
+        assert_eq!(held.retained_ranges - before.retained_ranges, 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        closed.tables_done();
+        let done = super::closed_retention_telemetry();
+        assert_eq!(done.retained_slots, before.retained_slots);
+        assert_eq!(done.retained_ranges, before.retained_ranges);
+        assert_eq!(done.latency_count - before.latency_count, 1);
+        assert!(done.latency_max_ns >= 20_000_000, "latency must run from Close: {done:?}");
+        assert_eq!(done.reclaim_count - before.reclaim_count, 1);
+        drop(closed);
+        let dropped = super::closed_retention_telemetry();
+        assert_eq!(dropped.reclaim_count, done.reclaim_count, "nothing left to give back on Drop");
+
+        // Never closed: given back on Drop with no latency sample.
+        let c = host_heap.dynamic(3).unwrap();
+        let mut open = crate::draw::State::default();
+        open.test_track_dynamic(heap.id(), c, 3);
+        drop(open);
+        let after = super::closed_retention_telemetry();
+        assert_eq!(after.latency_count, dropped.latency_count);
+        assert_eq!(after.reclaim_count - dropped.reclaim_count, 1);
+        assert_eq!(host_heap.dynamic_free(), cap);
+
+        let line = super::format_dynamic_report(Some(host_heap.dynamic_telemetry()), after);
+        assert!(line.starts_with("dynamic descriptor slots: 0 of "), "{line}");
+        assert!(line.contains("largest free run") && line.contains("closed lists hold"), "{line}");
     }
 
     #[test]
