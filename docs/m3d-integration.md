@@ -114,7 +114,14 @@ No physical-GPU workload was run. Because the Debug Layer is unavailable, barrie
 
 ## Integrated validation
 
-@@VALIDATION@@
+The suites ran on the integration merge built from `5439e1f` and the head branch at `6be764e`, the tree this report commit then extends by this section alone (`git diff` between the validated tree and the integrated one: `docs/m3d-integration.md` only). Rust 1.98.1, WARP, serial wrappers (`--test-threads=1`, inherited `VICTORY_*`/`RUST_TEST_*` cleared), each suite under an independent 90-minute `timeout` watchdog. Counts are from each run's `report.json`. A test that printed `VICTORY_UNAVAILABLE` counts as unavailable, not passed. *Unique* is the number of distinct `binary::test` names.
+
+| Suite | Unique | Entered | Executed | Passed | Failed | Ignored | Unavailable | Cargo exit / complete |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Default (`tools/test-synthetic.ps1`) | 1,196 | 1,138 | 1,106 | 1,106 | 0 | 58 | 32 | 0 / true |
+| All features (`-Diagnostics`) | 1,256 | 1,197 | 1,165 | 1,165 | 0 | 59 | 32 | 0 / true |
+
+These are exactly the counts M3D-V reported (1,106 / 1,165); the integration added no test. Asset policy: `asset policy: 401 files ok`. `git diff --check 5439e1f..HEAD`: clean. The local reports are `target/m1b-reports/64004d9f-6d1d-4d08-819d-475966b307de` (default) and `target/m1b-reports/388f628a-bc82-4773-b382-b9f772914553` (all features); they were not committed.
 
 ## Verdict
 
