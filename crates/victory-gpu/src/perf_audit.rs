@@ -1536,9 +1536,10 @@ fn perf_audit_b_dynamic_allocator() {
 #[ignore]
 fn perf_audit_m3d_queue_and_subresource() {
     use windows::core::Interface;
-    if run_with_watchdog(120) {
+    if !run_with_watchdog(600) {
         return;
     }
+    let scale: usize = std::env::var("VICTORY_M3D_BENCH_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(10).max(1);
     let Some(host) = crate::host::host() else {
         eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
         return;
@@ -1558,7 +1559,7 @@ fn perf_audit_m3d_queue_and_subresource() {
         // 1. Resource transition recording overhead (32 textures x 8 state changes = 256 transitions).
         let mut trans_ns = Vec::with_capacity(64);
         let list = host.new_list().expect("new list");
-        for iter in 0..74usize {
+        for iter in 0..(10 + 64 * scale) {
             let t0 = Instant::now();
             for &tex in &textures {
                 let st = if iter % 2 == 0 { 0x4 } else { 0x80 }; // RENDER_TARGET <-> PIXEL_SHADER_RESOURCE
@@ -1581,7 +1582,7 @@ fn perf_audit_m3d_queue_and_subresource() {
 
         // 2. Direct-queue submission & prelude overhead (25 submissions touching 8 textures).
         let mut submit_ns = Vec::with_capacity(25);
-        for iter in 0..30usize {
+        for iter in 0..(5 + 25 * scale) {
             let l = host.new_list().expect("sub list");
             let st = if iter % 2 == 0 { 0x400 } else { 0x80 };
             for &tex in &textures[..8] {
@@ -1654,8 +1655,12 @@ fn perf_audit_m3d_queue_and_subresource() {
         };
         let mut xfer_ns = Vec::with_capacity(16);
         let mut fence_val = 0u64;
-        let wall_start = Instant::now();
-        for iter in 0..20usize {
+        let xfers = 4 + 16 * scale;
+        let mut wall_start = Instant::now();
+        for iter in 0..xfers {
+            if iter == 4 {
+                wall_start = Instant::now();
+            }
             let t0 = Instant::now();
             fence_val += 1;
             unsafe {
@@ -1679,7 +1684,7 @@ fn perf_audit_m3d_queue_and_subresource() {
             }
         }
         let wall_s = wall_start.elapsed().as_secs_f64();
-        let mb_s = (20.0 * (XFER_BYTES as f64) / (1024.0 * 1024.0)) / wall_s.max(1e-9);
+        let mb_s = ((xfers - 4) as f64 * (XFER_BYTES as f64) / (1024.0 * 1024.0)) / wall_s.max(1e-9);
         record_stats(
             "m3d_cross_queue",
             "M3D.3_copy_to_direct_1mib_xfer",
@@ -1687,6 +1692,42 @@ fn perf_audit_m3d_queue_and_subresource() {
             summarize(&mut xfer_ns),
             &format!(",\"mib_per_sec\":{mb_s:.1}"),
         );
+    }
+
+    // M3D.4 (M3D-R): textures in mixed states. Each iteration moves one level
+    // of each of 32 four-level textures on its own, then all back to
+    // whole-resource use (one barrier per differing level), and submits.
+    let mut mixed_textures = Vec::new();
+    for _ in 0..32usize {
+        let r = crate::resource::test_texture_2d(64, 64, 1, 4, 28, 1);
+        let _ = crate::resource::host_copy(r).expect("WARP host texture");
+        mixed_textures.push(r);
+    }
+    for rep in 1..=REPS {
+        let mut record_ns = Vec::new();
+        let mut submit_ns = Vec::new();
+        for iter in 0..(5 + 25 * scale) {
+            let l = host.new_list().expect("mixed list");
+            let t0 = Instant::now();
+            for &tex in &mixed_textures {
+                let _ = crate::list::ensure_subresource_state(&l, tex, (iter % 4) as u32, 0x80);
+                let _ = crate::list::ensure_state(&l, tex, 0x4);
+            }
+            let recorded = t0.elapsed().as_nanos() as u64;
+            l.close();
+            let t1 = Instant::now();
+            host.execute(&[&l]);
+            let submitted = t1.elapsed().as_nanos() as u64;
+            if iter >= 5 {
+                record_ns.push(recorded);
+                submit_ns.push(submitted);
+            }
+        }
+        record_stats("m3d_mixed", "M3D.4_mixed_record_32tex", rep, summarize(&mut record_ns), ",\"textures\":32");
+        record_stats("m3d_mixed", "M3D.4_mixed_submit_32tex", rep, summarize(&mut submit_ns), ",\"textures\":32");
+    }
+    for r in mixed_textures {
+        release_com(r);
     }
 
     for r in textures {
