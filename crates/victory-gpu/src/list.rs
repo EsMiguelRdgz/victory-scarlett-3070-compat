@@ -789,10 +789,11 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
-/// The barrier on host resources, or `None` if it names a resource the host
-/// GPU does not have (buffers so far).
+/// Translates one guest barrier into zero or more host barriers (P6-C1:
+/// preserves per-subresource transition indices and splits divergent whole-resource
+/// transitions into exact per-subresource barriers).
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn host_barriers(list: &crate::host::HostList, b: &Barrier, out: &mut Vec<Barrier>) {
     use windows::core::Interface;
     let keep_host = |r: This| {
         let tex = list.recorded_texture(r)?;
@@ -803,35 +804,43 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // A split barrier's first half: its second half transitions.
             const BEGIN_ONLY: u32 = 1;
             if b.flags & BEGIN_ONLY != 0 {
-                return None;
+                return;
             }
-            // shortcut: whole resources, from the state the list tracked
-            // (`HostList::transition`); subresources are not told apart.
+            let subresource = b.second as u32;
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
-            Some(Barrier {
-                kind: 0,
-                flags: 0,
-                first: texture.as_raw().cast_const().cast(),
-                second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
-            })
+            let Some((texture, legal_wanted, transitions)) =
+                list.transition_subresource(b.first, subresource, wanted)
+            else {
+                return;
+            };
+            let raw: This = texture.as_raw().cast_const().cast();
+            for (sub, before) in transitions {
+                out.push(Barrier {
+                    kind: 0,
+                    flags: 0,
+                    first: raw,
+                    second: u64::from(sub) | (u64::from(before) << 32),
+                    last: u64::from(legal_wanted),
+                });
+            }
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
+        1 => {
+            let first = if b.first.is_null() {
                 b.first
             } else {
-                keep_host(b.first)?
-            },
-            second: if b.second == 0 {
+                let Some(p) = keep_host(b.first) else { return };
+                p
+            };
+            let second = if b.second == 0 {
                 0
             } else {
-                keep_host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
+                let Some(p) = keep_host(b.second as This) else { return };
+                p as u64
+            };
+            out.push(Barrier { first, second, ..*b });
+        }
+        2 => {
+            let first = if b.first.is_null() {
                 b.first
             } else {
                 // A depth texture's unordered access is its colour twin's
@@ -841,13 +850,23 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                     Some(twin) => {
                         list.keep_texture(twin.colour.clone()).as_raw().cast_const().cast()
                     }
-                    None => keep_host(b.first)?,
+                    None => {
+                        let Some(p) = keep_host(b.first) else { return };
+                        p
+                    }
                 }
-            },
-            ..*b
-        }),
-        _ => None,
+            };
+            out.push(Barrier { first, ..*b });
+        }
+        _ => {}
     }
+}
+
+#[cfg(all(windows, test))]
+fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+    let mut out = Vec::new();
+    host_barriers(list, b, &mut out);
+    out.into_iter().next()
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -873,10 +892,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            host_barriers(list, b, &mut host);
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -904,16 +923,45 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+/// Moves a specific subresource (or `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`)
+/// of a title texture's host copy to `state` in the list, if needed (P6-C1).
+#[cfg(windows)]
+pub(crate) fn ensure_subresource_state(
+    list: &crate::host::HostList,
+    resource: This,
+    subresource: u32,
+    state: u32,
+) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES as State};
+    if let Some((texture, legal_wanted, transitions)) =
+        list.transition_subresource(resource, subresource, state)
+        && !transitions.is_empty()
+    {
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = transitions
+            .into_iter()
+            .map(|(sub, before)| {
+                crate::host::transition_subresource_barrier(
+                    texture,
+                    sub,
+                    State(before as i32),
+                    State(legal_wanted as i32),
+                )
+            })
+            .collect();
+        // SAFETY: an open list and a live texture.
+        unsafe { list.list.ResourceBarrier(&barriers) };
+    }
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
-        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
-    }
+    ensure_subresource_state(
+        list,
+        resource,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        state,
+    );
 }
 
 #[cfg(windows)]
@@ -1189,7 +1237,12 @@ extern "system" fn copy_texture_region(
                 crate::texture::upload(list, src.resource, &texture);
             }
             if !same {
-                ensure_state(list, src.resource, COPY_SOURCE);
+                let src_sub = if src.kind != FOOTPRINT {
+                    src.footprint.offset as u32
+                } else {
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                };
+                ensure_subresource_state(list, src.resource, src_sub, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
         }
@@ -1239,7 +1292,12 @@ extern "system" fn copy_texture_region(
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        ensure_state(list, dst.resource, COPY_DEST);
+        let dst_sub = if dst.kind != FOOTPRINT {
+            dst.footprint.offset as u32
+        } else {
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+        };
+        ensure_subresource_state(list, dst.resource, dst_sub, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
@@ -1397,8 +1455,8 @@ extern "system" fn resolve(
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, &to, Some(dst_sub));
-        ensure_state(list, dst, RESOLVE_DEST);
-        ensure_state(list, src, RESOLVE_SOURCE);
+        ensure_subresource_state(list, dst, dst_sub, RESOLVE_DEST);
+        ensure_subresource_state(list, src, src_sub, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));

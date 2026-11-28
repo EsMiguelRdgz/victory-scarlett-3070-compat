@@ -1242,11 +1242,93 @@ struct Resource {
 /// one. Lists that use the texture hold it until they are reset: the title
 /// may release a resource whose commands it recorded but not yet submitted
 /// (console memory outlives the object; a host texture must outlive the
+/// Number of D3D12 format planes for a DXGI format (`2` for depth-stencil and
+/// planar YUV formats, `1` otherwise).
+#[cfg(windows)]
+pub(crate) fn plane_count(format: i32) -> u32 {
+    match format {
+        // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS, X32_TYPELESS_G8X24_UINT
+        19 | 20 | 21 | 22
+        // R24G8_TYPELESS, D24_UNORM_S8_UINT, R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT
+        | 44 | 45 | 46 | 47
+        // NV12, P010, P016
+        | 103 | 104 | 105 => 2,
+        _ => 1,
+    }
+}
+
+/// Per-subresource D3D12 resource state tracker for a `HostTexture`.
+/// Uses a zero-allocation `Uniform(state)` fast path whenever all subresources
+/// share the same state, promoting to `PerSubresource` on divergent transitions
+/// and automatically collapsing back to `Uniform` once subresources converge.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubresourceStates {
+    Uniform(u32),
+    PerSubresource(Vec<u32>),
+}
+
+#[cfg(windows)]
+impl SubresourceStates {
+    #[inline]
+    pub(crate) fn get(&self, sub: u32) -> u32 {
+        match self {
+            Self::Uniform(s) => *s,
+            Self::PerSubresource(v) => v.get(sub as usize).copied().unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_one(&mut self, sub: u32, count: u32, state: u32) {
+        match self {
+            Self::Uniform(s) => {
+                if *s == state {
+                    return;
+                }
+                let mut v = vec![*s; count.max(1) as usize];
+                if let Some(slot) = v.get_mut(sub as usize) {
+                    *slot = state;
+                }
+                *self = Self::PerSubresource(v);
+            }
+            Self::PerSubresource(v) => {
+                if let Some(slot) = v.get_mut(sub as usize) {
+                    *slot = state;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_collapse(&mut self) -> Option<u32> {
+        match self {
+            Self::Uniform(s) => Some(*s),
+            Self::PerSubresource(v) => {
+                let first = *v.first()?;
+                if v.iter().all(|&s| s == first) {
+                    *self = Self::Uniform(first);
+                    Some(first)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// lists that name it).
 #[cfg(windows)]
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
+    /// Exact per-subresource D3D12 state (P6-C1); `state` above mirrors the
+    /// uniform state (or subresource 0 when divergent) for lock-free readers.
+    pub(crate) subresource_states: std::sync::Mutex<SubresourceStates>,
+    /// Cached subresource geometry for O(1) subresource indexing.
+    pub(crate) mip_levels: u32,
+    pub(crate) array_size: u32,
+    pub(crate) planes: u32,
+    pub(crate) subresources: u32,
     /// The bytes the host gives it.
     bytes: u64,
     /// Whether its contents come from title memory ([`fills`]): counted in
@@ -3315,14 +3397,29 @@ impl HostTexture {
 
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let mip_levels = u32::from(desc.MipLevels).max(1);
+        let array_size = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(desc.DepthOrArraySize).max(1)
+        };
+        let planes = plane_count(desc.Format.0);
+        let subresources = mip_levels.saturating_mul(array_size).saturating_mul(planes).max(1);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            subresource_states: std::sync::Mutex::new(SubresourceStates::Uniform(state)),
+            mip_levels,
+            array_size,
+            planes,
+            subresources,
             bytes,
             filled: false,
             tiled: None,
@@ -3344,12 +3441,27 @@ impl HostTexture {
         state: u32,
         tiled: crate::tiles::Tiled,
     ) -> HostTexture {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let mip_levels = u32::from(desc.MipLevels).max(1);
+        let array_size = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(desc.DepthOrArraySize).max(1)
+        };
+        let planes = plane_count(desc.Format.0);
+        let subresources = mip_levels.saturating_mul(array_size).saturating_mul(planes).max(1);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            subresource_states: std::sync::Mutex::new(SubresourceStates::Uniform(state)),
+            mip_levels,
+            array_size,
+            planes,
+            subresources,
             bytes: 0,
             filled: false,
             tiled: Some(tiled),
