@@ -1509,3 +1509,50 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
     }
     eprintln!("ran on the hardware device: partial counts 45, 1, 33, 0 exact in 32-lane waves");
 }
+
+/// (M4A analysis, ignored) The forms of one original wave64 program on a host of 32-lane
+/// waves, written as DXIL containers for disassembly (`dxc -dumpbin`): [`program`]'s OR of
+/// `1 << (t >> 1)` over the threads below s0, inside a per-lane branch. `chosen` is what
+/// `emit` gives with the switches unset; `paired` the exact paired form; `local` and
+/// `local_any` the per-host-wave forms (each half-wave ORing its own 32 lanes). Run with
+/// `M4A_DXIL_OUT=<dir>` and `--ignored`; with `VICTORY_WAVE_WHY=1` the forms tried are named.
+#[test]
+#[ignore = "M4A analysis: writes the DXIL of a wave64 program's forms to M4A_DXIL_OUT"]
+fn m4a_forms_of_a_wave64_or_on_a_32_lane_host() {
+    let out = std::path::PathBuf::from(std::env::var("M4A_DXIL_OUT").expect("M4A_DXIL_OUT"));
+    let native = program(0xBF88_0000);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let chosen = super::emit(&c, &native, &p, &st, &io, &res).map(|s| (s, None));
+    let paired = super::paired(&c, &native, &p, &io, &res);
+    let local = lower::with_local_waves(|| super::emit_program(&c, &native, &p, &st, &io, &res));
+    let local_any = lower::with_local_waves_any(|| super::emit_program(&c, &native, &p, &st, &io, &res));
+    lower::TEST_HOST_WAVE.set(was);
+    for (name, r) in [("chosen", chosen), ("paired", paired), ("local", local), ("local_any", local_any)] {
+        match r {
+            Ok((shader, wave)) => {
+                std::fs::write(out.join(format!("{name}.dxil")), &shader.dxil).expect("write");
+                println!("M4A_FORM {name}: ok, wave {wave:?}, {} bytes", shader.dxil.len());
+            }
+            Err(e) => println!("M4A_FORM {name}: {e}"),
+        }
+    }
+    // The program's values by definition (CPU reference): thread t below s0 contributes
+    // `1 << (t >> 1)`. The console ORs the 64 lanes; a form where each host wave ORs its own
+    // 32 lanes (and stores) gives the OR of one half, whichever stores last.
+    let or_of = |lanes: std::ops::Range<u32>, below: u32| lanes.filter(|&t| t < below).fold(0u32, |m, t| m | 1 << (t >> 1));
+    for below in [64u32, 40, 33, 32, 10, 1] {
+        let (console, low, high) = (or_of(0..64, below), or_of(0..32, below), or_of(32..64, below));
+        let both = low != 0 && high != 0;
+        println!(
+            "M4A_REFERENCE below={below:2}: console {console:#010x}; per-half low {low:#010x}, high {high:#010x}; per-half form {}",
+            if both { "differs (one half's OR)" } else { "agrees (one half has no lane)" }
+        );
+        assert_eq!(console, low | high);
+    }
+}
