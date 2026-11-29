@@ -1776,6 +1776,27 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// of one level and one layer, as at first.
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
+    alias_locked(this, Some)
+}
+
+/// (M4) [`alias_of`] for a caller that uses the texture it finds (the alias
+/// copy): a reference to it, taken while the table's lock is held, so the
+/// title cannot let it go and free it before the copy is recorded. A texture
+/// already being released (no references left; its drop waits for that
+/// lock to leave the table) is not returned. Lookup-only callers keep
+/// [`alias_of`], which takes and drops nothing.
+/// Adapted from trustno1-coder/VIctory-NVIDIA 74d6f24 (CuteBooty, after
+/// CwWwWwW's fxceless/victory-fork #1336, GPL-3.0); Scarlett's
+/// `object::GuestRef` is the reference taken only while the count is not 0.
+#[cfg(windows)]
+pub(crate) fn alias_held(this: This) -> Option<object::GuestRef> {
+    alias_locked(this, object::GuestRef::acquire)
+}
+
+/// The search of [`alias_of`]; `pin` is given the texture found while the
+/// table's lock is still held.
+#[cfg(windows)]
+fn alias_locked<T>(this: This, pin: impl FnOnce(This) -> Option<T>) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1836,7 +1857,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    if same { pin(other) } else { None }
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -6124,6 +6145,65 @@ float4 lit() : SV_Target { return 1.0; }
             let drawn = matches!(class, 65 | 129);
             assert_eq!(covered, drawn, "texel {i}, class {class}");
         }
+    }
+
+    /// (M4) A texture found through a placed view's alias is held while it
+    /// is used. A title render target is placed in a heap, and a view
+    /// texture is placed at its address in the same shape. Through
+    /// `alias_of` (a bare pointer), the title's release frees the target
+    /// while the caller still has its address: that is the use-after-free
+    /// window of the alias copy. Through `alias_held` the title's release
+    /// leaves the target alive (one reference, ours) and still found; it
+    /// goes when the held reference is dropped.
+    #[cfg(windows)]
+    #[test]
+    fn m4_an_alias_copy_holds_its_source() {
+        let null = std::ptr::null();
+        let target_desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 1,
+        };
+        let place = |heap: This| {
+            let mut out = null;
+            let hr = create_placed(null, heap, 0, &target_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut out);
+            assert_eq!(hr, S_OK);
+            out
+        };
+        let view_at = |target: This| {
+            let address = resource(target).data() as u64;
+            let words = [3u32, 0, 0, 0, 64, 0, 64, (1 << 16) | 1, 28, 1, 0, 1, 0, 0];
+            texture_at(address, &words).expect("a view texture")
+        };
+        // The bare pointer: the title's release frees the target under it.
+        let heap_a = heap(2 * KIB_64);
+        let target = place(heap_a);
+        let view = view_at(target);
+        let Some(found) = alias_of(view) else {
+            eprintln!("VICTORY_UNAVAILABLE: placed aliases are off (VICTORY_ALIAS_COPY=0)");
+            return;
+        };
+        assert_eq!(found, target);
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0, "freed while the caller holds its address");
+        assert_eq!(alias_of(view), None);
+        // Held: the title's release leaves it alive and found.
+        let heap_b = heap(2 * KIB_64);
+        let target = place(heap_b);
+        let view = view_at(target);
+        let held = alias_held(view).expect("the target, held");
+        assert_eq!(held.address(), target as usize);
+        assert_eq!(slot::<Release>(target, 0x10)(target), 1, "the held reference keeps it");
+        assert_eq!(alias_of(view), Some(target), "still in the table: not freed");
+        drop(held);
+        assert_eq!(alias_of(view), None, "gone with the last reference");
     }
 
     #[test]

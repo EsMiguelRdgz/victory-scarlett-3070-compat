@@ -6573,8 +6573,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
             // the host (title memory does not have them).
             #[cfg(feature = "diagnostics")]
             let step = LayerStep::named(list, || texture_label("tables: alias copy into", *resource));
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            // (M4) The source is held while its copy is recorded.
+            let aliased = crate::resource::alias_held(*resource as This)
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.address() as This));
             #[cfg(feature = "diagnostics")]
             drop(step);
             if !aliased
