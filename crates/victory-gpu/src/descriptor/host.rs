@@ -6366,6 +6366,23 @@ mod tests {
         assert!(spans.note(9, big + 0x2800, big + 0x2800 + 0x2c000, true).is_empty());
     }
 
+    /// (M4, independent of upstream's data) Three 512-byte textures packed
+    /// at 0x200, 0x400 and 0x600 past a 64 KiB boundary share no byte:
+    /// none makes another stale. A fourth of 128 bytes that starts inside
+    /// the second's bytes (0x500..0x580) makes the second stale, and only
+    /// the second.
+    #[test]
+    fn m4_packed_small_textures_share_no_byte() {
+        let mut spans = Spans::default();
+        let base = 0x7_1234_0000u64;
+        for (slot, at) in [(1u32, 0x200u64), (2, 0x400), (3, 0x600)] {
+            assert!(spans.note(slot, base + at, base + at + 0x200, true).is_empty(), "slot {slot}");
+        }
+        assert_eq!(spans.note(4, base + 0x500, base + 0x580, true), vec![2]);
+        assert_eq!(spans.slots_at(base + 0x200), vec![1]);
+        assert_eq!(spans.slots_at(base + 0x600), vec![3]);
+    }
+
     /// Views at address 0 describe no memory: the title writes them one
     /// after the other, each of its own size, and none makes another stale
     /// (108,157 of a run's 139,485 stale views were these).
