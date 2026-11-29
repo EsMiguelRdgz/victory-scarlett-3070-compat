@@ -1000,8 +1000,14 @@ fn record_upload(
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     // (Not before one that leaves parts out: this host copy was uploaded
-    // before, and the parts left out are its contents.)
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) && skip.is_empty() {
+    // before, and the parts left out are its contents.) (M4) Only where
+    // D3D12 allows one: a texture cut from a block or a reserved one, never
+    // a committed texture (`crate::pool::may_alias`).
+    if crate::pool::on()
+        && !staging.uploaded.load(Relaxed)
+        && skip.is_empty()
+        && crate::pool::may_alias(texture)
+    {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -2521,5 +2527,63 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+/// (M4) Upload into a host copy the pool does not take.
+#[cfg(all(test, windows))]
+mod m4_tests {
+    /// The first upload into a title texture too large for a pool block
+    /// (4,224 x 4,224 RGBA8, linear: 68 MiB, over the 64 MiB block), whose
+    /// host copy is therefore committed, records no aliasing barrier, so its list closes and runs. Before M4 the barrier
+    /// was recorded whenever the pool was on: the runtime refuses it on a
+    /// committed resource (`E_INVALIDARG` at `Close`, see
+    /// `pool::tests::an_aliasing_barrier_on_a_committed_texture_is_refused`),
+    /// and the host ended the run (`host::fail`).
+    ///
+    /// The body runs in a child process: the defect ends a process
+    /// (`host::fail`), which would take the whole test binary with it.
+    #[test]
+    fn the_first_upload_into_a_committed_copy_closes() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const CHILD: &str = "VICTORY_M4_ALIAS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("start the child");
+            let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            if text.contains("VICTORY_UNAVAILABLE") {
+                eprintln!("VICTORY_UNAVAILABLE: {}", text.lines().find(|l| l.contains("VICTORY_UNAVAILABLE")).unwrap_or(""));
+                return;
+            }
+            assert!(out.status.success() && text.contains("1 passed;"), "child {}: {text}", out.status);
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        if !crate::pool::on() {
+            eprintln!("VICTORY_UNAVAILABLE: the texture pool is off (VICTORY_TEXTURE_POOL=0)");
+            return;
+        }
+        // 4,224 x 4,224 RGBA8, one level, linear (layout 1).
+        let desc = [3u32, 0, 0, 0, 4224, 0, 4224, (1 << 16) | 1, 28, 1, 0, 1, 0, 0];
+        let bytes = crate::resource::placed_bytes(&desc).expect("a layout") as usize;
+        // SAFETY: memory of our own that stays for the test process.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let texture = crate::resource::texture_at(at as u64, &desc).expect("a title texture");
+        let copy = crate::resource::host_copy(texture).expect("a host copy");
+        assert!(!crate::pool::may_alias(&copy.texture), "the host copy is committed");
+        let list = host.new_list().expect("a list");
+        crate::texture::upload(&list, texture, &copy.texture);
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

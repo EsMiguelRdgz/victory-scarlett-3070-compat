@@ -1476,9 +1476,35 @@ fn made_now(texture: &ID3D12Resource) {
     recent.push_back((texture.as_raw() as usize, now));
 }
 
+/// The private-data key of a pool piece's reclaim object ([`give_back_with`]).
+const RECLAIM_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// (M4) Whether D3D12 lets an aliasing barrier name `texture`. That is true
+/// of a piece placed in one of the pool's blocks (it carries the reclaim
+/// object of [`give_back_with`]) and of a reserved resource (the page
+/// pool's, the title's reserved textures: they have no heap of their own).
+/// It is not true of a committed texture: every texture the pool does not
+/// take (targets, depth, multisampled, cleared, XOR-swizzled or too large).
+/// Aliasing barriers are defined for placed and reserved resources only.
+///
+/// Adapted from trustno1-coder/VIctory-NVIDIA cc3b465 (adwen-007, GPL-3.0),
+/// which checks the pool's mark alone; the reserved case is ours (the page
+/// pool, which upstream's check would leave without its barrier).
+pub(crate) fn may_alias(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a presence query without a buffer writes only `size` (and
+    // takes no reference).
+    if unsafe { texture.GetPrivateData(&RECLAIM_KEY, &mut size, None) }.is_ok() {
+        return true;
+    }
+    let mut properties = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: plain query; it fails for a reserved resource, which has no heap.
+    unsafe { texture.GetHeapProperties(Some(&raw mut properties), None) }.is_err()
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+    const KEY: GUID = RECLAIM_KEY;
     let raw = texture.as_raw() as usize;
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, texture: raw }));
     if heap_pack().1 {
@@ -1624,6 +1650,132 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (M4) Only placed and reserved textures may be named by an aliasing
+    /// barrier: a committed texture may not, whatever the pool does.
+    #[test]
+    fn only_placed_and_reserved_textures_may_be_aliased() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let desc = |layout: D3D12_TEXTURE_LAYOUT, side: u64| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: side,
+            Height: side as u32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: layout,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let (mut committed, mut reserved): (Option<ID3D12Resource>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: plain object creation with valid descriptions.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc(D3D12_TEXTURE_LAYOUT_UNKNOWN, 64),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut committed,
+                )
+                .unwrap();
+            host.device
+                .CreateReservedResource(
+                    &desc(D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, 256),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut reserved,
+                )
+                .unwrap();
+        }
+        assert!(!may_alias(&committed.unwrap()), "a committed texture");
+        assert!(may_alias(&reserved.unwrap()), "a reserved texture");
+        if on() {
+            let small = desc(D3D12_TEXTURE_LAYOUT_UNKNOWN, 64);
+            // SAFETY: a valid description.
+            match unsafe { texture(&host.device, &raw const small, D3D12_RESOURCE_STATE_COMMON) } {
+                Some(piece) => assert!(may_alias(&piece), "a piece of a pool block"),
+                None => eprintln!("(no pool piece on this host)"),
+            }
+        }
+    }
+
+    /// (M4) The defect `may_alias` prevents: an aliasing barrier naming a
+    /// committed texture is refused by the runtime when its list is closed
+    /// (`E_INVALIDARG`), while the same barrier naming a reserved texture
+    /// is accepted.
+    #[test]
+    fn an_aliasing_barrier_on_a_committed_texture_is_refused() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+            return;
+        };
+        let desc = |layout: D3D12_TEXTURE_LAYOUT, side: u64| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: side,
+            Height: side as u32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: layout,
+            ..Default::default()
+        };
+        let close_with_barrier_on = |texture: &ID3D12Resource| -> windows::core::Result<()> {
+            // SAFETY: a fresh allocator and list; the barrier borrows the texture.
+            unsafe {
+                let allocator: ID3D12CommandAllocator =
+                    host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            pResourceAfter: std::mem::transmute_copy(texture),
+                        }),
+                    },
+                }]);
+                list.Close()
+            }
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let (mut committed, mut reserved): (Option<ID3D12Resource>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: plain object creation with valid descriptions.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc(D3D12_TEXTURE_LAYOUT_UNKNOWN, 64),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut committed,
+                )
+                .unwrap();
+            host.device
+                .CreateReservedResource(
+                    &desc(D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, 256),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut reserved,
+                )
+                .unwrap();
+        }
+        let refused = close_with_barrier_on(committed.as_ref().unwrap());
+        println!("M4_ALIAS committed close: {refused:?}");
+        assert!(close_with_barrier_on(reserved.as_ref().unwrap()).is_ok(), "a reserved texture");
+        assert!(refused.is_err(), "the runtime refuses an aliasing barrier on a committed texture");
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
 
     /// Tests that set the card's figures ([`CARD`]) one at a time.
     pub(super) static CARD_TEST: Mutex<()> = Mutex::new(());
