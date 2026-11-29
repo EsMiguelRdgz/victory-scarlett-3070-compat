@@ -738,3 +738,46 @@ fn m3dv_2_multi_group_submission_orders_subsequent_groups_behind_relay_fetch() {
     crate::host::relay_fetch_done(1);
     assert_eq!(f.fetched(), val_g0, "inter-group fetch must read group 0 bytes");
 }
+
+/// (M4, ordering) The title records list A, which samples title texture T
+/// (its upload from title memory is recorded into A), then list B, whose copy
+/// writes T on the host (`texture::host_written`), and submits B before A. On
+/// the console A reads what B wrote, since T has no copy of its own. If A's
+/// recorded upload runs after B, it puts title memory (which B never touched)
+/// over B's texels. Reproduces upstream 3f6ba01's hazard outside its
+/// deferred-upload mode.
+///
+/// Known defect (M4, reproduced on WARP: the texel reads 0x11111111, title
+/// memory): the upload is decided when A is recorded and cannot be undone at
+/// submission. A fix (predicating the upload copy on a word written at
+/// submission) touches the M3D upload and synchronization path and is left
+/// for its own change. Run with `--ignored` to see it.
+#[test]
+#[ignore = "known defect (M4): a recorded upload overwrites a later host write submitted before it"]
+fn m4_an_upload_recorded_before_a_host_write_and_submitted_after_it() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let Some(host) = crate::host::host() else {
+        eprintln!("VICTORY_UNAVAILABLE: WARP host device required");
+        return;
+    };
+    let desc = [3u32, 0, 0, 0, 64, 0, 64, (1 << 16) | 1, 28, 1, 0, 1, 0, 0];
+    let bytes = crate::resource::placed_bytes(&desc).expect("a layout") as usize;
+    // SAFETY: memory of our own that stays for the test process.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u32>();
+    // SAFETY: `bytes` of our own memory.
+    unsafe { std::slice::from_raw_parts_mut(at, bytes / 4).fill(0x1111_1111) };
+    let texture = crate::resource::texture_at(at as u64, &desc).expect("a title texture");
+    let copy = crate::resource::host_copy(texture).expect("a host copy");
+    let a = host.new_list().unwrap();
+    crate::texture::upload(&a, texture, &copy.texture);
+    a.close();
+    let b = host.new_list().unwrap();
+    fill(host, &b, texture, 0, 0x2222_2222);
+    crate::texture::host_written(texture);
+    b.close();
+    host.execute(&[&b]);
+    host.execute(&[&a]);
+    let texel = read(host, texture, 0);
+    println!("M4_ORDER texel after B then A: {texel:#010x}");
+    assert_eq!(texel, 0x2222_2222, "the host's write survives a list recorded before it");
+}
