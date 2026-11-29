@@ -668,6 +668,12 @@ pub(crate) fn base_switch(name: &'static str) -> bool {
 /// cool_fox's wave-wide default (soldsawn's order); unset: cool_fox's forms win where they
 /// translate, and the paired form only takes what nothing else did.
 fn pairs_first() -> bool {
+    // (M4A) Tests otherwise always see it on (`base_switch` is on under `cfg(test)`): a test
+    // may model the release default.
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIRS_FIRST.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| base_switch("VICTORY_WAVE_PAIRS_FIRST"))
 }
@@ -697,6 +703,8 @@ fn pairs_on() -> bool {
 thread_local! {
     /// A test's choice for [`pairs_on`], for its thread only.
     static TEST_PAIRS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// (M4A) A test's choice for [`pairs_first`], for its thread only.
+    static TEST_PAIRS_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`emit`] in every form but the paired one, with the wave size the result requires of the

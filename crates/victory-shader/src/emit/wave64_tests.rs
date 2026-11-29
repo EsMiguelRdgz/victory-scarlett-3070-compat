@@ -1556,3 +1556,70 @@ fn m4a_forms_of_a_wave64_or_on_a_32_lane_host() {
         assert_eq!(console, low | high);
     }
 }
+
+/// (M4A) What `VICTORY_WAVE_PAIRS_FIRST` changes, on the tile-classification shape of
+/// [`a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate_one`]: a
+/// wave-wide OR used past a per-lane branch, with 0x77 left when no thread took it. In the
+/// release default (switch unset) `emit` gives the approximate per-host-wave form; with the
+/// switch, the exact paired form. The CPU reference gives the console's value for every thread
+/// and what the per-half form gives: with s0 <= 32 the upper 32 threads (the lower half of an
+/// 8x8 tile, rows 4-7, where lanes run row by row) store 0x77 instead of the lower half's OR.
+#[test]
+fn m4a_pairs_first_turns_the_approximate_tile_classification_exact() {
+    let mut w = vec![
+        sop1(0x03, 7, LIT), // s_mov_b32 s7, 0x77
+        0x77,
+        vop1(0x01, 5, k(1)),    // v_mov_b32 v5, 1
+        vop2(0x16, 6, k(1), 0), // v_lshrrev_b32 v6, 1, v0
+        vop2(0x1A, 7, v(6), 5), // v_lshlrev_b32 v7, v6, v5
+        vopc(0xC4, 0, 0),       // v_cmp_gt_u32 vcc, s0, v0
+        sop1(0x24, 12, VCC),    // s_and_saveexec_b64 s[12:13], vcc
+        sopp(0x08, 20),         // s_cbranch_execz past the OR
+    ];
+    w.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    w.extend([
+        sop1(0x04, EXEC, 12), // s_mov_b64 exec, s[12:13]
+        vop1(0x01, 8, 7),     // v_mov_b32 v8, s7
+    ]);
+    w.extend(stores([8, 7, 6, 0]));
+    let native = native_with(&w, true, 64, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let pairs = super::paired(&c, &native, &p, &io, &res).expect("the paired form").0;
+    let approximate = lower::with_local_waves(|| super::emit_program(&c, &native, &p, &st, &io, &res))
+        .expect("the per-host-wave form")
+        .0;
+    let release = super::TEST_PAIRS_FIRST.replace(Some(false));
+    let default_choice = super::emit(&c, &native, &p, &st, &io, &res).expect("emit, switch unset");
+    super::TEST_PAIRS_FIRST.set(Some(true));
+    let switched = super::emit(&c, &native, &p, &st, &io, &res).expect("emit, VICTORY_WAVE_PAIRS_FIRST=1");
+    super::TEST_PAIRS_FIRST.set(release);
+    lower::TEST_HOST_WAVE.set(was);
+    assert!(default_choice.dxil == approximate.dxil, "the release default is the approximate per-half form");
+    assert!(switched.dxil == pairs.dxil, "with VICTORY_WAVE_PAIRS_FIRST=1 it is the exact paired form");
+    assert!(pairs.dxil != approximate.dxil);
+    // CPU reference: thread t below s0 contributes 1 << (t >> 1); every thread stores s7.
+    let or_of = |lanes: std::ops::Range<u32>, s0: u32| lanes.filter(|&t| t < s0).fold(0u32, |m, t| m | 1 << (t >> 1));
+    for s0 in [0u32, 1, 16, 32, 33, 48, 64] {
+        let console = if s0 == 0 { 0x77 } else { or_of(0..64, s0) };
+        let half = |lanes: std::ops::Range<u32>| {
+            let o = or_of(lanes, s0);
+            if o == 0 { 0x77 } else { o }
+        };
+        let (low, high) = (half(0..32), half(32..64));
+        let wrong = [low, high].iter().filter(|&&v| v != console).count();
+        println!(
+            "M4A_TILE s0={s0:2}: console {console:#010x} in all 64 threads; per-half form: threads 0-31 {low:#010x}, 32-63 {high:#010x} ({})",
+            if wrong == 0 { "same" } else { "differs" }
+        );
+        if (1..=32).contains(&s0) {
+            assert_eq!(high, 0x77, "the upper half sees no thread, as a separate wave");
+            assert_ne!(console, 0x77);
+        }
+    }
+}

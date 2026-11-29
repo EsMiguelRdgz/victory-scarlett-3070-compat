@@ -85,3 +85,35 @@ This matches upstream's description of dark tiles in two water lighting programs
 
 - Test: `crates/victory-shader/src/emit/wave64_tests.rs`, `m4a_forms_of_a_wave64_or_on_a_32_lane_host` (ignored, CPU only).
 - Local disassembly: `target/m4a-dxil/{chosen,paired,local,local_any}.{dxil,ll}` (not committed).
+
+## 7. `VICTORY_WAVE_PAIRS_FIRST=1`: what it changes, and how to A/B it
+
+**Synthetic result (CPU):** `emit::wave64_tests::m4a_pairs_first_turns_the_approximate_tile_classification_exact` uses Scarlett's original tile-classification program: a wave-wide OR used past a per-lane branch, with `0x77` when no thread took the branch.
+- **Release default** (switch unset): `emit` returns the approximate per-half form. For 1 ≤ *s0* ≤ 32, threads 32–63 (rows 4–7 of an 8×8 tile when lanes run row by row) store `0x77` instead of the tile's OR. For *s0* > 32, each half stores its own half-OR.
+- **With the switch:** `emit` returns the exact paired form, the value the console's 64 lanes compute.
+- **Mutation check:** disabling the switch's effect in `exactly()` makes the test fail. Source restored.
+- **Test hook:** the test uses a `cfg(test)` override, `TEST_PAIRS_FIRST`. Without it, tests always see the switch on, because `base_switch` is on under `cfg(test)`.
+
+The numerical execution of the paired form is in `wave64_tests.rs` and runs only on the RTX 3070 (WARP waves are 4 lanes). It has not run in this validation.
+
+**Cache safety:** the switch is in the translator's switch fingerprint (the build script collects every `"VICTORY_…"` literal), so its translations get cache entries of their own. Default-run entries are not replaced, and unsetting the switch serves them again.
+
+**One-run A/B by the operator** (not run here: running the title is outside this assignment):
+- The launcher clears inherited `VICTORY_*` variables, so the switch must go through its `-More` option.
+- A separate cache folder makes the launcher translate the shaders ahead with the switch set, and leaves the existing cache untouched.
+- The switch already exists in the integration baseline `2b75206`, so the current build can be used.
+- Saves live in the launcher's data folder (`%LOCALAPPDATA%\victory-scarlett\data`), which this command shares with normal runs. Back up the working save first, as usual.
+
+From the checkout's root, in PowerShell:
+
+```powershell
+& .\scripts\play-scarlett.ps1 -Cache "$env:LOCALAPPDATA\victory-scarlett\cache-pairs-first" -More @{ VICTORY_WAVE_PAIRS_FIRST = '1' }
+```
+
+What to compare against the Series S reference and Scarlett's current water, at the same place and time of day:
+- the rectangular dark blocks;
+- overall water quality (reflections, transmission, foam);
+- other passes the 36 switched programs feed: shadow-mask tiles, temporal resolves, irradiance and fallback lighting, light clustering, scattering, decals, the light atlas;
+- frame rate.
+
+To go back, start normally, without `-More` and `-Cache`. Nothing is changed on disk except the new cache folder, which can be deleted afterwards.
