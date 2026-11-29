@@ -27,7 +27,7 @@ and diff the DXIL hashes per program.
 | `VICTORY_PS_QUAD_READS` | ours | present (always on, `helpers_read`) | switch added on cool_fox's path | 1 | no |
 | Mesh corner 9-bit index (c0228d9) + 2 tests | upstream | present | – | – | no |
 | `VICTORY_WAVE_PAIRS` paired wave64 form | soldsawn 26600c6 | lacking | ported. Used only where nothing else translates a program (cool_fox refused it) | 1 | no (additive) |
-| `VICTORY_WAVE_PAIRS_FIRST` | portB | – | the paired form before the approximate forms and before cool_fox's wave-wide default (two scene kernels, driver loops) | 0 | with =1: yes (soldsawn: 36 approximate programs + the wide-default ones) |
+| `VICTORY_WAVE_PAIRS_FIRST` | portB | – | the paired form before the approximate forms and before cool_fox's wave-wide default (two scene kernels, driver loops) | **1** (since `feature/wave-pairs-default`; was 0) | yes (soldsawn: 36 approximate programs + the wide-default ones) |
 | `VICTORY_WAVE64_REFUSE` | D1 = cool_fox 8cc31ab | present (always on) | switch added | 1 | no |
 | `VICTORY_SPILL_STRICT` | D1 = cool_fox 8cc31ab | present | switch added | 1 | no |
 | `VICTORY_TRACE_GUARDS` (T1) | D1 = cool_fox f4b48ad | present (always on) | kept as cool_fox's, no switch | – | no |
@@ -57,8 +57,10 @@ and diff the DXIL hashes per program.
 
 translator.md says the paired form is the better design for a 32-lane card: it is exact, and it puts no barriers
 inside loops. cool_fox's widen form has a device-loss history in our runs 121-124. But the user set cool_fox's
-output as the floor, so cool_fox's order stays the default (`VICTORY_WAVE_PAIRS_FIRST=0`). The paired form only
-takes programs that nothing else translates. A/B for a run: `VICTORY_WAVE_PAIRS_FIRST=1`. The count
+output as the floor, so cool_fox's order stayed the default until `feature/wave-pairs-default`, which makes the
+paired form first by default (the operator's decision, for the half-tile results of the approximate forms; see the
+M4A analysis). `VICTORY_WAVE_PAIRS_FIRST=0` restores cool_fox's order, where the paired form only takes programs
+that nothing else translates. The count
 `emit::WAVE_PAIRED_BEFORE_WIDE` says how many programs moved off the widen form.
 
 ## Counters / log lines

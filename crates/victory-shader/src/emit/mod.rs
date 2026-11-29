@@ -664,12 +664,19 @@ pub(crate) fn base_switch(name: &'static str) -> bool {
     cfg!(test) || std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
-/// (portB) `VICTORY_WAVE_PAIRS_FIRST=1`: the paired form before an approximate form and before
-/// cool_fox's wave-wide default (soldsawn's order); unset: cool_fox's forms win where they
-/// translate, and the paired form only takes what nothing else did.
+/// (portB) The paired form before an approximate form and before cool_fox's wave-wide default
+/// (soldsawn's order): on by default (the exact form, where the approximate ones give each
+/// half-wave its own reductions, ballots and elections: half-tile results in tiled passes).
+/// `VICTORY_WAVE_PAIRS_FIRST=0`: cool_fox's order, as before (cool_fox's forms win where they
+/// translate, and the paired form only takes what nothing else did).
 fn pairs_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| base_switch("VICTORY_WAVE_PAIRS_FIRST"))
+    *ON.get_or_init(|| pairs_first_from(std::env::var_os("VICTORY_WAVE_PAIRS_FIRST").as_deref()))
+}
+
+/// [`pairs_first`] from the switch's value: on unless it is `0`.
+fn pairs_first_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// (cool_fox 8cc31ab, D1 T3) `VICTORY_WAVE64_REFUSE` (default 1; =0: a 64-lane result is
@@ -881,8 +888,8 @@ fn emit_forms(
                     // kernels and the driver's active-lane loops; with
                     // `VICTORY_WAVE_PAIRS_FIRST=1` the paired form (exact, no barriers inside
                     // loops) is tried first for them and the wave-wide form stays their
-                    // fallback. Unset (default) or an explicit `VICTORY_WAVE_WIDE=1`:
-                    // cool_fox's order.
+                    // fallback (the default; `VICTORY_WAVE_PAIRS_FIRST=0` or an explicit
+                    // `VICTORY_WAVE_WIDE=1`: cool_fox's order).
                     if wide_option.is_none() && pairs_on() && pairs_first() {
                         let again = paired(c, native, p, io, res);
                         report("paired lanes, before cool_fox's wave-wide default", &again);
@@ -4014,5 +4021,18 @@ mod barycentric_tests {
         let rows: Vec<(&str, u32, Option<u32>)> = out.iter().map(|e| (e.name.as_str(), e.index, e.row)).collect();
         assert_eq!(rows, [("SV_Position", 0, Some(0)), ("TEXCOORD", 1, Some(2))]);
         validate(&shader);
+    }
+}
+
+/// The paired form's place in the order: first unless `VICTORY_WAVE_PAIRS_FIRST=0`.
+#[cfg(test)]
+mod pairs_first_tests {
+    #[test]
+    fn the_paired_form_comes_first_unless_switched_off() {
+        use std::ffi::OsStr;
+        assert!(super::pairs_first_from(None), "unset: paired first (the default)");
+        assert!(super::pairs_first_from(Some(OsStr::new("1"))));
+        assert!(super::pairs_first_from(Some(OsStr::new(""))), "set empty: not 0, so on");
+        assert!(!super::pairs_first_from(Some(OsStr::new("0"))), "0: cool_fox's order (rollback)");
     }
 }
