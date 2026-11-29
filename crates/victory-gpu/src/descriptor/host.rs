@@ -1091,10 +1091,16 @@ impl TextureQueue {
 
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
+    ///
+    /// (M4) A whole-upload fingerprint noted for its recheck is forgotten:
+    /// its memory is gone, and when it comes back the slot is looked at as
+    /// one never checked. Adapted from trustno1-coder/VIctory-NVIDIA
+    /// aec5c86 (mikey, GPL-3.0).
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.same(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+            w.checked = Default::default();
         }
     }
 
@@ -1131,9 +1137,13 @@ impl TextureQueue {
 
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
+    /// (M4) A whole-upload fingerprint cannot describe a partial upload:
+    /// it is forgotten, or a recheck finding the same bytes would leave the
+    /// host copy partial for good (aec5c86, adapted).
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            w.checked = Default::default();
         }
     }
 
@@ -6251,6 +6261,35 @@ mod tests {
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    /// (M4) A whole-upload fingerprint describes a whole upload only. A slot
+    /// uploaded whole (fingerprint noted for its recheck) whose memory then
+    /// goes (`later`) or is only partly there at its next upload (`partly`)
+    /// forgets that fingerprint. Otherwise, when the memory comes back
+    /// holding the same bytes, the recheck finds the fingerprint unchanged
+    /// and leaves the slot as it is, so the host copy keeps a partial
+    /// upload for good.
+    #[test]
+    fn m4_a_partial_upload_forgets_the_whole_upload_fingerprint() {
+        let mut q = TextureQueue::default();
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        q.written(30, 1, 0, false);
+        let w = write(&q, 30);
+        q.recheck(30, w, 2, (0x1_0000, 0x8000), 0xfeed, 0, 1);
+        assert_eq!(q.checked(30), Some((0x1_0000, 0x8000, 0xfeed, 0, 1)));
+        q.partly(30, w, 3, 0x4000);
+        assert_eq!(q.checked(30), None, "a partial upload keeps no whole-upload fingerprint");
+        assert_eq!(q.mapped(30), 0x4000);
+        // Memory gone at a look after a whole upload: the same.
+        q.written(31, 4, 0, false);
+        let w = write(&q, 31);
+        q.recheck(31, w, 5, (0x2_0000, 0x1000), 0xbeef, 0, 4);
+        q.later(31, w, 5, 4);
+        assert_eq!(q.checked(31), None, "a look with the memory gone keeps no fingerprint");
+        // A recheck after either notes its fingerprint again.
+        q.recheck(31, w, 9, (0x2_0000, 0x1000), 0xbeef, 0, 8);
+        assert!(q.checked(31).is_some());
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();
