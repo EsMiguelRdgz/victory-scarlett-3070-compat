@@ -78,7 +78,7 @@ This matches upstream's description of dark tiles in two water lighting programs
 ## 5. What would settle it (each needs a decision or an authorization)
 
 1. **In-game A/B of `VICTORY_WAVE_PAIRS_FIRST=1`** against the Series S reference and Scarlett's current water. This needs no code change: the exact paired form is tried before the approximate one. It needs authorization to run the title. Per `tools/docs/fox-port-B.md`, the default was kept at cool_fox's order to preserve the reference output. Expected risk: the paired form changes the 36 programs the comment names. It must be checked for both the artifact and water quality.
-2. **Translation of the two named water programs** under each form (`VICTORY_WAVE_WHY=1` names the form chosen), with the same disassembly diff as §2. This needs the operator's explicit permission to process the title's shader containers, which the M4 rules currently exclude.
+2. ~~**Translation of the two named water programs**~~ **Declined by the operator (2026-11-29): the analysis stays synthetic-only.** Kept for the record: under each form (`VICTORY_WAVE_WHY=1` names the form chosen), with the same disassembly diff as §2. This needs the operator's explicit permission to process the title's shader containers, which the M4 rules currently exclude.
 3. **Physical runs of `wave64_tests.rs`.** These are numerical tests of the exact forms, which WARP's 4-lane waves cannot run. They need a physical-workload authorization.
 
 ## 6. Files
